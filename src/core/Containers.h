@@ -9,7 +9,32 @@
 #include <new>
 #include <immintrin.h>
 
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+
 namespace Velox {
+
+// ============================================================================
+// Cross-platform aligned allocation helpers
+// ============================================================================
+inline void* AlignedAlloc(size_t size, size_t alignment) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void* ptr = nullptr;
+    size_t safeAlign = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    return (posix_memalign(&ptr, safeAlign, size) == 0) ? ptr : nullptr;
+#endif
+}
+
+inline void AlignedFree(void* ptr) {
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
 
 // ============================================================================
 // FixedArray: Stack/Inline Fixed Capacity Buffer (0 Dynamic Allocations)
@@ -245,11 +270,11 @@ public:
         size_t newWordCount = (bitCount + 63) / 64;
         if (newWordCount > m_wordCount) {
             // 32-byte aligned for AVX2
-            uint64_t* newWords = static_cast<uint64_t*>(_aligned_malloc(newWordCount * sizeof(uint64_t), 32));
+            uint64_t* newWords = static_cast<uint64_t*>(AlignedAlloc(newWordCount * sizeof(uint64_t), 32));
             assert(newWords && "Bitset allocation failed!");
             if (m_words) {
                 std::memcpy(newWords, m_words, m_wordCount * sizeof(uint64_t));
-                _aligned_free(m_words);
+                AlignedFree(m_words);
             }
             // Zero initialize newly expanded words
             std::memset(newWords + m_wordCount, 0, (newWordCount - m_wordCount) * sizeof(uint64_t));
@@ -308,13 +333,13 @@ class LinearArena {
 public:
     explicit LinearArena(size_t capacityBytes = 4 * 1024 * 1024) // 4 MB default
         : m_capacity(capacityBytes), m_offset(0) {
-        m_buffer = static_cast<uint8_t*>(_aligned_malloc(m_capacity, 64)); // 64-byte cache line align
+        m_buffer = static_cast<uint8_t*>(AlignedAlloc(m_capacity, 64)); // 64-byte cache line align
         assert(m_buffer && "LinearArena allocation failed!");
     }
 
     ~LinearArena() {
         if (m_buffer) {
-            _aligned_free(m_buffer);
+            AlignedFree(m_buffer);
             m_buffer = nullptr;
         }
         m_offset = 0;
