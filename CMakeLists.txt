@@ -18,7 +18,9 @@ option(VELOX_SIMD "Enable SIMD math optimizations" ON)
 
 # Subdirectories
 add_subdirectory(src)
-add_subdirectory(visualizer)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/visualizer/CMakeLists.txt")
+    add_subdirectory(visualizer)
+endif()
 
 # Tests & Benchmarks
 set(TEST_FILES
