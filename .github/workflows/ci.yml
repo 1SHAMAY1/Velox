@@ -19,21 +19,37 @@ jobs:
             cc: cl
             cxx: cl
             build_type: Release
+            cmake_args: ""
+          - name: Windows (Clang)
+            os: windows-latest
+            cc: clang-cl
+            cxx: clang-cl
+            build_type: Release
+            cmake_args: "-T ClangCL"
           - name: Linux (GCC)
             os: ubuntu-latest
             cc: gcc
             cxx: g++
             build_type: Release
+            cmake_args: ""
           - name: Linux (Clang)
             os: ubuntu-latest
             cc: clang
             cxx: clang++
             build_type: Release
+            cmake_args: ""
           - name: macOS (Clang)
             os: macos-latest
             cc: clang
             cxx: clang++
             build_type: Release
+            cmake_args: "-DCMAKE_OSX_ARCHITECTURES=x86_64"
+          - name: macOS (Xcode)
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            cmake_args: "-G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64"
 
     steps:
       - name: Checkout
@@ -43,7 +59,7 @@ jobs:
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} ${{ matrix.cmake_args }}
 
       - name: Build
         run: cmake --build build --config ${{ matrix.build_type }} --parallel
