@@ -37,10 +37,13 @@ if(MSVC)
     )
 else()
     target_compile_options(Velox PRIVATE 
-        -Wall -Wextra -mavx2 -ffast-math
+        -Wall -Wextra -ffast-math
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O2>
     )
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
+        target_compile_options(Velox PRIVATE -mavx2)
+    endif()
 endif()
 
 target_compile_definitions(Velox PUBLIC VELOX_STATIC)
