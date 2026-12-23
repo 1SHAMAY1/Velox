@@ -20,10 +20,16 @@ target_include_directories(Velox PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/api
 )
 
+# OpenMP
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(Velox PUBLIC OpenMP::OpenMP_CXX)
+endif()
+
 # Compiler flags & optimizations
 if(MSVC)
     target_compile_options(Velox PRIVATE 
-        /W4 /arch:AVX2 /fp:fast /openmp
+        /W4 /arch:AVX2 /fp:fast
         $<$<CONFIG:Debug>:/Ob2>
         $<$<CONFIG:Release>:/O2>
         $<$<CONFIG:RelWithDebInfo>:/O2>
@@ -31,7 +37,7 @@ if(MSVC)
     )
 else()
     target_compile_options(Velox PRIVATE 
-        -Wall -Wextra -mavx2 -ffast-math -fopenmp
+        -Wall -Wextra -mavx2 -ffast-math
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O2>
     )
