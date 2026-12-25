@@ -10,6 +10,7 @@
  */
 
 #include <velox/Types.h>
+#include "Containers.h"
 #include <vector>
 #include <unordered_map>
 #include <typeindex>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <queue>
 #include <array>
+#include <functional>
 
 namespace Velox {
 
@@ -64,18 +66,22 @@ namespace Velox {
             m_denseEntities.reserve(32);
         }
 
-        /// Adds `component` for `entity`. Assumes the entity does not already have one.
+        /// Adds or overwrites `component` for `entity`.
         void InsertData(EntityID entity, T component) {
             if (entity >= m_sparseEntityMap.size()) {
                 m_sparseEntityMap.resize(std::max(m_sparseEntityMap.size() * 2, static_cast<size_t>(entity + 128)), INVALID_INDEX);
+            }
+            if (m_sparseEntityMap[entity] != INVALID_INDEX) {
+                m_componentArray[m_sparseEntityMap[entity]] = std::move(component);
+                return;
             }
             size_t newIndex = m_size;
             m_sparseEntityMap[entity] = newIndex;
             m_denseEntities.push_back(entity);
             if (newIndex < m_componentArray.size()) {
-                m_componentArray[newIndex] = component;
+                m_componentArray[newIndex] = std::move(component);
             } else {
-                m_componentArray.push_back(component);
+                m_componentArray.push_back(std::move(component));
             }
             m_size++;
         }
@@ -148,7 +154,7 @@ namespace Velox {
     class VELOX_API EntityManager {
     public:
         /// Seeds the free list with every entity ID up to MAX_ENTITIES.
-        EntityManager() {
+        EntityManager() : m_aliveEntities(MAX_ENTITIES) {
             for (EntityID i = 0; i < MAX_ENTITIES; ++i) {
                 m_availableEntities.push(i);
             }
@@ -159,13 +165,25 @@ namespace Velox {
             assert(m_livingEntityCount < MAX_ENTITIES && "Too many entities in existence.");
             EntityID id = m_availableEntities.front();
             m_availableEntities.pop();
+            m_aliveEntities.Set(id);
             m_livingEntityCount++;
+            if (id + 1 > m_maxEntityID) {
+                m_maxEntityID = id + 1;
+            }
             return id;
         }
 
         /// Releases `entity` back to the pool and removes all of its components.
+        /// Safely ignores out-of-range or already-destroyed entity IDs.
         void DestroyEntity(EntityID entity) {
-            assert(entity < MAX_ENTITIES && "Entity out of range.");
+            if (entity >= MAX_ENTITIES || !m_aliveEntities.Test(entity)) {
+                return;
+            }
+
+            // Notify destroy listeners before stripping components (e.g. joint cleanup)
+            for (const auto& cb : m_destroyCallbacks) {
+                cb(entity);
+            }
 
             // Remove from all component arrays
             for (auto const& pair : m_componentArrays) {
@@ -173,8 +191,24 @@ namespace Velox {
                 component->EntityDestroyed(entity);
             }
 
+            m_aliveEntities.Clear(entity);
             m_availableEntities.push(entity);
             m_livingEntityCount--;
+        }
+
+        /// Returns true if `entity` is currently alive.
+        inline bool IsAlive(EntityID entity) const {
+            return entity < MAX_ENTITIES && m_aliveEntities.Test(entity);
+        }
+
+        /// Returns 1 + highest EntityID ever allocated in this manager.
+        inline EntityID GetMaxEntityID() const {
+            return m_maxEntityID;
+        }
+
+        /// Registers a callback invoked whenever an entity is destroyed.
+        void AddDestroyCallback(std::function<void(EntityID)> cb) {
+            m_destroyCallbacks.push_back(std::move(cb));
         }
 
         /// Registers component type T, allocating its backing ComponentArray.
@@ -199,7 +233,21 @@ namespace Velox {
         /// Attaches a component of type T to `entity`.
         template<typename T>
         void AddComponent(EntityID entity, T component) {
+            if (!HasComponentType<T>()) {
+                RegisterComponent<T>();
+            }
             GetComponentArray<T>()->InsertData(entity, component);
+        }
+
+        /// Attaches default component of type T to `entity` and returns a reference.
+        template<typename T>
+        T& AddComponent(EntityID entity) {
+            if (!HasComponentType<T>()) {
+                RegisterComponent<T>();
+            }
+            T defaultComp{};
+            GetComponentArray<T>()->InsertData(entity, defaultComp);
+            return GetComponent<T>(entity);
         }
 
         /// Detaches the component of type T from `entity`, if present.
@@ -263,7 +311,10 @@ namespace Velox {
         }
         static const EntityID MAX_ENTITIES = 10000; ///< Upper bound on simultaneously live entities.
         std::queue<EntityID> m_availableEntities;    ///< Free list of recyclable entity IDs.
+        Bitset m_aliveEntities;                      ///< Tracks live entities to guard against double-destroy.
         uint32_t m_livingEntityCount = 0;            ///< Number of entities currently allocated.
+        EntityID m_maxEntityID = 0;                  ///< High-water mark (1 + max allocated EntityID).
+        std::vector<std::function<void(EntityID)>> m_destroyCallbacks;
 
         std::unordered_map<std::type_index, ComponentTypeID> m_componentTypes;             ///< Registered component type IDs, keyed by std::type_index.
         std::unordered_map<std::type_index, std::shared_ptr<IComponentArray>> m_componentArrays; ///< Backing storage per registered component type.

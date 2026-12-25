@@ -25,6 +25,13 @@ endif()
 # Tests & Benchmarks
 set(TEST_FILES
     test_math
+    test_math3d
+    test_primitives3d
+    test_collision3d
+    test_rigidbody_stacking_3d
+    test_rigidbody_restitution_friction_3d
+    test_joints_3d
+    test_api_3d
     test_ecs
     test_primitives
     test_joints_softbody
@@ -33,15 +40,14 @@ set(TEST_FILES
     test_rigidbody_stacking
     test_rigidbody_restitution
     test_rigidbody_ccd
-    test_rigidbody_ccd_bullet
-    test_rigidbody_friction_slope
     test_softbody_area_volume
     test_softbody_shape_match
-    test_softbody_shape_matching
+    test_2d_audit_regressions
     test_chaos_stress
     test_physics_stress
     test_decentralized_behavior
     test_all_scenes_headless
+    test_all_scenes_3d_headless
 )
 
 foreach(TEST_NAME ${TEST_FILES})
@@ -57,6 +63,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_physics.cpp")
     add_executable(benchmark_physics benchmarks/benchmark_physics.cpp)
     target_link_libraries(benchmark_physics PRIVATE Velox)
     target_include_directories(benchmark_physics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_physics_3d.cpp")
+    add_executable(benchmark_physics_3d benchmarks/benchmark_physics_3d.cpp)
+    target_link_libraries(benchmark_physics_3d PRIVATE Velox)
+    target_include_directories(benchmark_physics_3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_real_engines_3d.cpp")
+    add_executable(benchmark_real_engines_3d benchmarks/benchmark_real_engines_3d.cpp)
+    target_link_libraries(benchmark_real_engines_3d PRIVATE Velox)
+    target_include_directories(benchmark_real_engines_3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 endif()
 
 include(FetchContent)

@@ -60,10 +60,14 @@ namespace Velox {
         /// Access to the world's physics pipeline (e.g. for raycasts).
         PhysicsSystem& GetPhysicsSystem() { return *m_physicsSystem; }
 
+        /// Allocates a unique per-world collision group ID for soft bodies.
+        int AllocateSoftBodyGroupId() { return m_nextSoftBodyGroupId++; }
+
     private:
         std::shared_ptr<EntityManager> m_entityManager;
         std::unique_ptr<PhysicsSystem> m_physicsSystem;
         Vec2 m_gravity;
+        int m_nextSoftBodyGroupId = 1000;
     };
 
 }

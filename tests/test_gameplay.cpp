@@ -35,8 +35,8 @@ void TestOscillation() {
     Velox_AddTransform(world, platform, 200.0f, 200.0f, 0.0f);
     Velox_AddMovement(world, platform);
     Velox_AddRigidBody(world, platform, 0.0f, true); // Kinematic/Static
-    // Axis: (1, 0), Amplitude: 50 px, Frequency: 6.2831853f rad/s (1 Hz)
-    Velox_AddOscillation(world, platform, 1.0f, 0.0f, 50.0f, 6.2831853f);
+    // Axis: (1, 0), Amplitude: 50 px, Frequency: 1.0 Hz
+    Velox_AddOscillation(world, platform, 1.0f, 0.0f, 50.0f, 1.0f);
 
     // Step 0.25s (quarter period = peak amplitude of 50px)
     for (int i = 0; i < 15; ++i) {

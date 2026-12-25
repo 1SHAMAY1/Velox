@@ -19,14 +19,17 @@ extern "C" {
     }
 
     void Velox_DestroyWorld(VeloxWorld* world) {
+        if (!world) return;
         delete reinterpret_cast<World*>(world);
     }
 
     void Velox_Step(VeloxWorld* world, float dt) {
+        if (!world) return;
         reinterpret_cast<World*>(world)->Step(dt);
     }
 
     EntityID Velox_CreateEntity(VeloxWorld* world) {
+        if (!world) return INVALID_ENTITY;
         return reinterpret_cast<World*>(world)->GetEntityManager().CreateEntity();
     }
 
@@ -38,6 +41,7 @@ extern "C" {
     }
 
     void Velox_AddTransform(VeloxWorld* world, EntityID entity, float x, float y, float rotation) {
+        if (!world) return;
         TransformComponent tc;
         tc.Position = {x, y};
         tc.Rotation = rotation;
@@ -69,6 +73,7 @@ extern "C" {
     }
 
     void Velox_GetPosition(VeloxWorld* world, EntityID entity, float* x, float* y, float* rotation) {
+        if (!world) return;
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         if (em.HasComponent<TransformComponent>(entity)) {
             auto& tc = em.GetComponent<TransformComponent>(entity);
@@ -79,6 +84,7 @@ extern "C" {
     }
 
     void Velox_GetVelocity(VeloxWorld* world, EntityID entity, float* vx, float* vy, float* angularVelocity) {
+        if (!world) return;
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         if (em.HasComponent<MovementComponent>(entity)) {
             auto& mc = em.GetComponent<MovementComponent>(entity);
@@ -89,6 +95,7 @@ extern "C" {
     }
 
     bool Velox_IsSleeping(VeloxWorld* world, EntityID entity) {
+        if (!world) return false;
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         if (em.HasComponent<RigidBodyComponent>(entity)) {
             return em.GetComponent<RigidBodyComponent>(entity).IsSleeping;
@@ -106,13 +113,15 @@ extern "C" {
     }
 
     void Velox_AddRigidBody(VeloxWorld* world, EntityID entity, float mass, bool isStatic) {
+        if (!world) return;
+        bool effectivelyStatic = isStatic || mass <= 0.0f || !std::isfinite(mass);
         RigidBodyComponent rb;
-        rb.Mass = mass;
-        rb.InverseMass = (isStatic || mass == 0.0f) ? 0.0f : 1.0f / mass;
-        rb.IsStatic = isStatic;
-        // Default Inertia for a box/circle (approx)
-        rb.Inertia = mass * 1.0f; 
-        rb.InverseInertia = (isStatic || mass == 0.0f) ? 0.0f : 1.0f / rb.Inertia;
+        rb.Mass = effectivelyStatic ? 0.0f : mass;
+        rb.InverseMass = effectivelyStatic ? 0.0f : 1.0f / rb.Mass;
+        rb.IsStatic = effectivelyStatic;
+        // Default Inertia for a box/circle (updated when a collider is attached)
+        rb.Inertia = effectivelyStatic ? 0.0f : rb.Mass * 1.0f;
+        rb.InverseInertia = effectivelyStatic ? 0.0f : 1.0f / rb.Inertia;
         
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         em.AddComponent(entity, rb);
@@ -128,6 +137,7 @@ extern "C" {
     }
 
     void Velox_AddMovement(VeloxWorld* world, EntityID entity) {
+        if (!world) return;
         MovementComponent mc;
         mc.Velocity = {0, 0};
         mc.AngularVelocity = 0.0f;
@@ -149,8 +159,8 @@ extern "C" {
     void Velox_AddOscillation(VeloxWorld* world, EntityID entity, float axisX, float axisY, float amplitude, float frequency) {
         if (!world) return;
         
-        // Get current position as center
-        float x, y, r;
+        // Get current position as center (zero-initialized if no TransformComponent exists)
+        float x = 0.0f, y = 0.0f, r = 0.0f;
         Velox_GetPosition(world, entity, &x, &y, &r);
         
         reinterpret_cast<World*>(world)->GetEntityManager().AddComponent(entity, Velox::OscillationComponent{
@@ -181,7 +191,7 @@ extern "C" {
         });
     }
 
-    void Velox_AddForceField(VeloxWorld* world, int entityID, int type, float strength, float radius) {
+    void Velox_AddForceField(VeloxWorld* world, Velox::EntityID entityID, int type, float strength, float radius) {
         if (!world) return;
         reinterpret_cast<World*>(world)->GetEntityManager().AddComponent(entityID, Velox::ForceFieldComponent{
             (Velox::ForceFieldType)type,
@@ -252,6 +262,7 @@ extern "C" {
     }
 
     void Velox_AddCircleCollider(VeloxWorld* world, Velox::EntityID entityID, float radius) {
+        if (!world || radius <= 0.0f) return;
         Velox::ColliderComponent col;
         col.Type = Velox::ColliderType::Circle;
         col.Data.Radius = radius;
@@ -272,6 +283,7 @@ extern "C" {
     }
 
     void Velox_AddBoxCollider(VeloxWorld* world, Velox::EntityID entityID, float width, float height) {
+        if (!world || width <= 0.0f || height <= 0.0f) return;
         Velox::ColliderComponent col;
         col.Type = Velox::ColliderType::Box;
         col.Data.BoxHalfExtents = { width * 0.5f, height * 0.5f };
@@ -322,17 +334,18 @@ extern "C" {
     }
 
     void Velox_AddPolygonCollider(VeloxWorld* world, Velox::EntityID entityID, float* verticesX, float* verticesY, int vertexCount) {
-        if (!world) return;
+        if (!world || !verticesX || !verticesY || vertexCount < 3) return;
         Velox::ColliderComponent col;
         col.Type = Velox::ColliderType::Polygon;
         col.CenterOffset = { 0, 0 };
         col.IsSensor = false;
         
+        col.Vertices.reserve(vertexCount);
         for (int i = 0; i < vertexCount; ++i) {
             col.Vertices.push_back({verticesX[i], verticesY[i]});
         }
         
-        // Approximate Radius & Box Half Extents for spatial hashing broadphase
+        // Approximate Radius & Box Half Extents for broadphase metadata
         float maxR = 0.0f;
         for (const auto& v : col.Vertices) {
             float dist = v.Magnitude();
@@ -344,37 +357,50 @@ extern "C" {
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         em.AddComponent(entityID, col);
 
-        // Compute proper inertia for a polygon: Approximate using solid circle or sum
+        // Compute exact polygon moment of inertia via shoelace triangulation
         if (em.HasComponent<RigidBodyComponent>(entityID)) {
             auto& rb = em.GetComponent<RigidBodyComponent>(entityID);
             if (!rb.IsStatic && rb.Mass > 0.0f) {
-                rb.Inertia = 0.5f * rb.Mass * maxR * maxR;
-                rb.InverseInertia = 1.0f / rb.Inertia;
+                Real num = 0.0f;
+                Real den = 0.0f;
+                for (int i = 0; i < vertexCount; ++i) {
+                    const Vec2& p1 = col.Vertices[i];
+                    const Vec2& p2 = col.Vertices[(i + 1) % vertexCount];
+                    Real cross = std::abs(p1.x * p2.y - p1.y * p2.x);
+                    num += cross * (p1.Dot(p1) + p1.Dot(p2) + p2.Dot(p2));
+                    den += cross;
+                }
+                Real inertia = (den > 1e-6f) ? ((rb.Mass / 6.0f) * (num / den)) : (0.5f * rb.Mass * maxR * maxR);
+                rb.Inertia = std::max(inertia, 1e-4f);
+                rb.InverseInertia = rb.FixedRotation ? 0.0f : (1.0f / rb.Inertia);
             }
         }
     }
 
     void Velox_AddChainCollider(VeloxWorld* world, Velox::EntityID entityID, float* pointsX, float* pointsY, int pointCount) {
-        if (!world) return;
+        if (!world || !pointsX || !pointsY || pointCount < 2) return;
         Velox::ColliderComponent col;
         col.Type = Velox::ColliderType::Chain;
         col.CenterOffset = { 0, 0 };
         col.IsSensor = false;
         
+        col.Vertices.reserve(pointCount);
         for (int i = 0; i < pointCount; ++i) {
             col.Vertices.push_back({pointsX[i], pointsY[i]});
         }
         
-        // Dynamic bounding box for spatial hashing
-        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
-        for (const auto& v : col.Vertices) {
+        // Dynamic bounding box metadata (Chain vertices are world-space)
+        float minX = col.Vertices[0].x, maxX = col.Vertices[0].x;
+        float minY = col.Vertices[0].y, maxY = col.Vertices[0].y;
+        for (size_t i = 1; i < col.Vertices.size(); ++i) {
+            const auto& v = col.Vertices[i];
             if (v.x < minX) minX = v.x;
             if (v.x > maxX) maxX = v.x;
             if (v.y < minY) minY = v.y;
             if (v.y > maxY) maxY = v.y;
         }
-        col.Data.BoxHalfExtents = { (maxX - minX)*0.5f, (maxY - minY)*0.5f };
-        col.CenterOffset = { (minX + maxX)*0.5f, (minY + maxY)*0.5f };
+        col.Data.BoxHalfExtents = { (maxX - minX) * 0.5f, (maxY - minY) * 0.5f };
+        col.CenterOffset = { (minX + maxX) * 0.5f, (minY + maxY) * 0.5f };
         col.Data.Radius = col.Data.BoxHalfExtents.Magnitude();
 
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
@@ -506,11 +532,11 @@ extern "C" {
     }
 
     Velox::EntityID Velox_CreateSoftBodyBlob(VeloxWorld* world, float cx, float cy, float radius, int nodeCount, float compliance, float jointCompliance, float nodeRadius) {
-        if (!world || nodeCount < 3) return 0;
-        auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
+        if (!world || nodeCount < 3 || radius <= 0.0f || nodeRadius <= 0.0f) return INVALID_ENTITY;
+        auto* w = reinterpret_cast<World*>(world);
+        auto& em = w->GetEntityManager();
 
-        static int nextGroupId = 1000;
-        int groupId = nextGroupId++;
+        int groupId = w->AllocateSoftBodyGroupId();
 
         std::vector<Velox::EntityID> nodes;
         nodes.reserve(nodeCount);
@@ -590,11 +616,11 @@ extern "C" {
     }
 
     Velox::EntityID Velox_CreateSoftBodyShapeMatched(VeloxWorld* world, float cx, float cy, float* verticesX, float* verticesY, int vertexCount, float stiffness, float nodeRadius) {
-        if (!world || vertexCount < 3) return 0;
-        auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
+        if (!world || !verticesX || !verticesY || vertexCount < 3 || nodeRadius <= 0.0f) return INVALID_ENTITY;
+        auto* w = reinterpret_cast<World*>(world);
+        auto& em = w->GetEntityManager();
 
-        static int nextGroupId = 2000;
-        int groupId = nextGroupId++;
+        int groupId = w->AllocateSoftBodyGroupId();
 
         std::vector<Velox::EntityID> nodes;
         nodes.reserve(vertexCount);
@@ -683,7 +709,7 @@ extern "C" {
     }
 
     Velox::EntityID Velox_GetSoftBodyNode(VeloxWorld* world, Velox::EntityID softBodyEntity, int nodeIndex) {
-        if (!world) return 0;
+        if (!world) return INVALID_ENTITY;
         auto& em = reinterpret_cast<World*>(world)->GetEntityManager();
         if (em.HasComponent<SoftBodyComponent>(softBodyEntity)) {
             auto& sb = em.GetComponent<SoftBodyComponent>(softBodyEntity);
@@ -691,7 +717,7 @@ extern "C" {
                 return sb.Nodes[nodeIndex];
             }
         }
-        return 0;
+        return INVALID_ENTITY;
     }
 
     void Velox_SetCollisionBeginCallback(VeloxWorld* world, VeloxCollisionCallback callback, void* userData) {

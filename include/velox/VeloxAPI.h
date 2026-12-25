@@ -64,7 +64,7 @@ extern "C" {
 
     /// Adds a ForceFieldComponent that pulls, pushes, or spins dynamic bodies within `radius`.
     /// `type` maps to Velox::ForceFieldType (Inward, Outward, Clockwise, AntiClockwise).
-    VELOX_API void Velox_AddForceField(VeloxWorld* world, int entityID, int type, float strength, float radius);
+    VELOX_API void Velox_AddForceField(VeloxWorld* world, Velox::EntityID entityID, int type, float strength, float radius);
 
     // --- Colliders ---
 
