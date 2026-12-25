@@ -7,9 +7,6 @@
 #include <cassert>
 #include <utility>
 #include <new>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
-#endif
 
 #if defined(_WIN32)
 #include <malloc.h>
@@ -17,16 +14,12 @@
 
 namespace Velox {
 
-// ============================================================================
-// Cross-platform aligned allocation helpers
-// ============================================================================
 inline void* AlignedAlloc(size_t size, size_t alignment) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
 #else
-    void* ptr = nullptr;
-    size_t safeAlign = alignment < sizeof(void*) ? sizeof(void*) : alignment;
-    return (posix_memalign(&ptr, safeAlign, size) == 0) ? ptr : nullptr;
+    size_t alignedSize = (size + alignment - 1) & ~(alignment - 1);
+    return std::aligned_alloc(alignment, alignedSize);
 #endif
 }
 
@@ -243,7 +236,7 @@ public:
 
     ~Bitset() {
         if (m_words) {
-            std::free(m_words);
+            AlignedFree(m_words);
             m_words = nullptr;
         }
         m_wordCount = 0;
@@ -268,6 +261,7 @@ public:
     }
 
     void Resize(size_t bitCount) {
+        size_t oldBitCount = m_bitCount;
         m_bitCount = bitCount;
         size_t newWordCount = (bitCount + 63) / 64;
         if (newWordCount > m_wordCount) {
@@ -282,6 +276,16 @@ public:
             std::memset(newWords + m_wordCount, 0, (newWordCount - m_wordCount) * sizeof(uint64_t));
             m_words = newWords;
             m_wordCount = newWordCount;
+        } else if (bitCount < oldBitCount && m_words && m_wordCount > 0) {
+            // Clear stale upper bits so shrinking and regrowing never resurrects old set bits
+            if (newWordCount < m_wordCount) {
+                std::memset(m_words + newWordCount, 0, (m_wordCount - newWordCount) * sizeof(uint64_t));
+            }
+            size_t remBits = bitCount % 64;
+            if (remBits != 0 && newWordCount > 0) {
+                uint64_t mask = (1ULL << remBits) - 1ULL;
+                m_words[newWordCount - 1] &= mask;
+            }
         }
     }
 
@@ -337,6 +341,29 @@ public:
         : m_capacity(capacityBytes), m_offset(0) {
         m_buffer = static_cast<uint8_t*>(AlignedAlloc(m_capacity, 64)); // 64-byte cache line align
         assert(m_buffer && "LinearArena allocation failed!");
+    }
+
+    LinearArena(const LinearArena&) = delete;
+    LinearArena& operator=(const LinearArena&) = delete;
+
+    LinearArena(LinearArena&& other) noexcept
+        : m_buffer(other.m_buffer), m_capacity(other.m_capacity), m_offset(other.m_offset) {
+        other.m_buffer = nullptr;
+        other.m_capacity = 0;
+        other.m_offset = 0;
+    }
+
+    LinearArena& operator=(LinearArena&& other) noexcept {
+        if (this != &other) {
+            if (m_buffer) AlignedFree(m_buffer);
+            m_buffer = other.m_buffer;
+            m_capacity = other.m_capacity;
+            m_offset = other.m_offset;
+            other.m_buffer = nullptr;
+            other.m_capacity = 0;
+            other.m_offset = 0;
+        }
+        return *this;
     }
 
     ~LinearArena() {

@@ -88,45 +88,112 @@ namespace Velox {
         Vec2 localP = relP.Rotate(-boxRotation);
         Vec2 localV = relV.Rotate(-boxRotation);
 
-        // Expanded box by radius (Minkowski sum with circle = rounded box)
-        Vec2 expHalf = boxHalfExtents + Vec2(radius, radius);
+        // 1. Check if circle already overlaps the box at t = 0
+        Vec2 clamped = {
+            std::max(-boxHalfExtents.x, std::min(localP.x, boxHalfExtents.x)),
+            std::max(-boxHalfExtents.y, std::min(localP.y, boxHalfExtents.y))
+        };
+        Vec2 diff0 = localP - clamped;
+        Real dist0Sqr = diff0.MagnitudeSqr();
+        if (dist0Sqr < radius * radius) {
+            Vec2 localN;
+            if (dist0Sqr > 1e-8f) {
+                localN = diff0 * (1.0f / std::sqrt(dist0Sqr));
+            } else {
+                // Center is inside the box: push out along nearest face
+                Real dx = boxHalfExtents.x - std::abs(localP.x);
+                Real dy = boxHalfExtents.y - std::abs(localP.y);
+                if (dx < dy) {
+                    localN = (localP.x < 0.0f) ? Vec2(-1.0f, 0.0f) : Vec2(1.0f, 0.0f);
+                } else {
+                    localN = (localP.y < 0.0f) ? Vec2(0.0f, -1.0f) : Vec2(0.0f, 1.0f);
+                }
+            }
+            outNormal = localN.Rotate(boxRotation);
+            return { true, 0.0f };
+        }
 
-        // Ray vs Expanded AABB in local space
-        Real tMin = 0.0f;
-        Real tMax = subDt;
-        Vec2 normal = {0.0f, 0.0f};
+        // Exact rounded-box Minkowski sum test:
+        // Test the 4 extruded face segments (Voronoi face regions) and 4 corner circles.
+        Real bestT = subDt + 1.0f;
+        Vec2 bestLocalN = {0.0f, 0.0f};
+        bool hit = false;
 
-        // X slab
+        // 2. Test 4 face slabs (exact edge hits within [-hx, hx] or [-hy, hy])
         if (std::abs(localV.x) > 1e-6f) {
-            Real t1 = (-expHalf.x - localP.x) / localV.x;
-            Real t2 = (expHalf.x - localP.x) / localV.x;
-            Vec2 n1 = {-1.0f, 0.0f};
-            Vec2 n2 = {1.0f, 0.0f};
-            if (t1 > t2) { std::swap(t1, t2); std::swap(n1, n2); }
-            if (t1 > tMin) { tMin = t1; normal = n1; }
-            tMax = std::min(tMax, t2);
-            if (tMin > tMax) return { false, 0.0f };
-        } else {
-            if (std::abs(localP.x) > expHalf.x) return { false, 0.0f };
+            // Left face (x = -hx - r, normal = (-1, 0))
+            Real tL = (-boxHalfExtents.x - radius - localP.x) / localV.x;
+            if (tL >= 0.0f && tL <= subDt && tL < bestT) {
+                Real yAtT = localP.y + localV.y * tL;
+                if (std::abs(yAtT) <= boxHalfExtents.y) {
+                    bestT = tL;
+                    bestLocalN = {-1.0f, 0.0f};
+                    hit = true;
+                }
+            }
+            // Right face (x = +hx + r, normal = (1, 0))
+            Real tR = (boxHalfExtents.x + radius - localP.x) / localV.x;
+            if (tR >= 0.0f && tR <= subDt && tR < bestT) {
+                Real yAtT = localP.y + localV.y * tR;
+                if (std::abs(yAtT) <= boxHalfExtents.y) {
+                    bestT = tR;
+                    bestLocalN = {1.0f, 0.0f};
+                    hit = true;
+                }
+            }
         }
-
-        // Y slab
         if (std::abs(localV.y) > 1e-6f) {
-            Real t1 = (-expHalf.y - localP.y) / localV.y;
-            Real t2 = (expHalf.y - localP.y) / localV.y;
-            Vec2 n1 = {0.0f, -1.0f};
-            Vec2 n2 = {0.0f, 1.0f};
-            if (t1 > t2) { std::swap(t1, t2); std::swap(n1, n2); }
-            if (t1 > tMin) { tMin = t1; normal = n1; }
-            tMax = std::min(tMax, t2);
-            if (tMin > tMax) return { false, 0.0f };
-        } else {
-            if (std::abs(localP.y) > expHalf.y) return { false, 0.0f };
+            // Top face (y = -hy - r, normal = (0, -1))
+            Real tT = (-boxHalfExtents.y - radius - localP.y) / localV.y;
+            if (tT >= 0.0f && tT <= subDt && tT < bestT) {
+                Real xAtT = localP.x + localV.x * tT;
+                if (std::abs(xAtT) <= boxHalfExtents.x) {
+                    bestT = tT;
+                    bestLocalN = {0.0f, -1.0f};
+                    hit = true;
+                }
+            }
+            // Bottom face (y = +hy + r, normal = (0, 1))
+            Real tB = (boxHalfExtents.y + radius - localP.y) / localV.y;
+            if (tB >= 0.0f && tB <= subDt && tB < bestT) {
+                Real xAtT = localP.x + localV.x * tB;
+                if (std::abs(xAtT) <= boxHalfExtents.x) {
+                    bestT = tB;
+                    bestLocalN = {0.0f, 1.0f};
+                    hit = true;
+                }
+            }
         }
 
-        if (tMin >= 0.0f && tMin <= subDt) {
-            outNormal = normal.Rotate(boxRotation);
-            return { true, tMin };
+        // 3. Test 4 corner circles of radius `radius`
+        const Vec2 corners[4] = {
+            {-boxHalfExtents.x, -boxHalfExtents.y},
+            { boxHalfExtents.x, -boxHalfExtents.y},
+            { boxHalfExtents.x,  boxHalfExtents.y},
+            {-boxHalfExtents.x,  boxHalfExtents.y}
+        };
+        Real a = localV.Dot(localV);
+        if (a > 1e-8f) {
+            for (int i = 0; i < 4; ++i) {
+                Vec2 dp = localP - corners[i];
+                Real b = 2.0f * dp.Dot(localV);
+                Real c = dp.MagnitudeSqr() - radius * radius;
+                Real disc = b * b - 4.0f * a * c;
+                if (disc < 0.0f) continue;
+                Real t = (-b - std::sqrt(disc)) / (2.0f * a);
+                if (t >= 0.0f && t <= subDt && t < bestT) {
+                    Vec2 hitOffset = (localP + localV * t) - corners[i];
+                    Real len = hitOffset.Magnitude();
+                    bestT = t;
+                    bestLocalN = (len > 1e-6f) ? (hitOffset * (1.0f / len)) : Vec2(0.0f, -1.0f);
+                    hit = true;
+                }
+            }
+        }
+
+        if (hit) {
+            outNormal = bestLocalN.Rotate(boxRotation);
+            return { true, bestT };
         }
 
         return { false, 0.0f };

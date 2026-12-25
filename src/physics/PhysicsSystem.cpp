@@ -19,6 +19,13 @@
 #include <unordered_map>
 #include <cmath>
 #include <algorithm>
+#include <bit>
+#if defined(VELOX_SIMD) && defined(__AVX2__)
+    #include <immintrin.h>
+    #define VELOX_USE_AVX2 1
+#else
+    #define VELOX_USE_AVX2 0
+#endif
 
 namespace Velox {
 
@@ -26,16 +33,52 @@ namespace Velox {
     constexpr Real SLEEP_LINEAR_THRESHOLD  = 4.0f;    // px/s
     constexpr Real SLEEP_ANGULAR_THRESHOLD = 0.08f;   // rad/s
     constexpr Real SLEEP_TIME_THRESHOLD    = 0.5f;    // seconds before sleeping
+    constexpr Real TWO_PI                  = 6.2831853071795864769f;
 
     PhysicsSystem::PhysicsSystem(std::shared_ptr<EntityManager> entityManager)
         : m_entityManager(entityManager) {
-        m_contacts.Reserve(1024);
-        m_candidatePairs.Reserve(2048);
+        m_contacts.Reserve(512);
+        m_candidatePairs.Reserve(1024);
+        m_coloredPairs.Reserve(1024);
+        m_pairColors.Reserve(1024);
+        m_entityColorMask.Resize(1024);
+        m_broadphaseAABBs.Reserve(512);
+        m_queryStamps.Resize(1024);
+        m_chunkContacts.resize(16);
+        for (auto& buf : m_chunkContacts) {
+            buf.Reserve(32);
+        }
+        if (m_entityManager) {
+            m_entityManager->AddDestroyCallback([this](EntityID id) {
+                OnEntityDestroyed(id);
+            });
+        }
+    }
+
+    void PhysicsSystem::OnEntityDestroyed(EntityID entity) {
+        if (!m_entityManager) return;
+        auto deactivateJoints = [&](auto* arr) {
+            if (!arr) return;
+            const auto& ids = arr->GetDenseEntities();
+            for (EntityID jid : ids) {
+                auto& j = arr->GetData(jid);
+                if (j.EntityA == entity || j.EntityB == entity) {
+                    j.IsActive = false;
+                }
+            }
+        };
+        deactivateJoints(m_entityManager->GetComponentArrayFast<JointComponent>());
+        deactivateJoints(m_entityManager->GetComponentArrayFast<RevoluteJointComponent>());
+        deactivateJoints(m_entityManager->GetComponentArrayFast<PrismaticJointComponent>());
+        deactivateJoints(m_entityManager->GetComponentArrayFast<GearJointComponent>());
+        deactivateJoints(m_entityManager->GetComponentArrayFast<PulleyJointComponent>());
     }
 
     /// Advances the full simulation by `dt`, snapshotting pre-integration velocities
     /// (needed for restitution) before running the sub-stepped XPBD pipeline.
     void PhysicsSystem::Step(Real dt) {
+        if (dt <= 0.0f || !std::isfinite(dt)) return;
+
         // 1. Execute all registered Pre-Step & Force Application behaviors
         const auto& behaviors = PhysicsBehaviorRegistry::Get().GetBehaviors();
         for (const auto& b : behaviors) {
@@ -51,21 +94,25 @@ namespace Velox {
         const auto& entities = m_entityManager->GetEntitiesWithComponent<RigidBodyComponent>();
         const int nEntities = static_cast<int>(entities.size());
 
-        // Run BVH Broadphase ONCE per frame with fat AABBs (O(N log N) -> single pass per frame)
+        // Run Broadphase & build conflict-free color batches ONCE per frame
         UpdateBroadphase(dt);
+        BuildConstraintBatches();
 
         // Run 4 sub-steps for optimal XPBD convergence at ultra-high FPS (>1,000 FPS)
         const int subSteps = 4;
         Real subDt = dt / (Real)subSteps;
 
-        // Initialize island manager with capacity for all entities
-        m_islandManager.Initialize(entities.size() * 2 + 1024);
+        // Initialize island manager sized by max EntityID (not rigid-body count)
+        size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), entities.size() + 1024);
+        m_islandManager.Initialize(maxIdCap);
 
         auto* softBodyArray = m_entityManager->GetComponentArrayFast<SoftBodyComponent>();
+        auto* jointArray = m_entityManager->GetComponentArrayFast<JointComponent>();
         auto* revArray = m_entityManager->GetComponentArrayFast<RevoluteJointComponent>();
         auto* prismArray = m_entityManager->GetComponentArrayFast<PrismaticJointComponent>();
         auto* gearArray = m_entityManager->GetComponentArrayFast<GearJointComponent>();
         auto* pulleyArray = m_entityManager->GetComponentArrayFast<PulleyJointComponent>();
+        auto* moveArrayStep = m_entityManager->GetComponentArrayFast<MovementComponent>();
 
         bool hasSoftBodies = softBodyArray && !softBodyArray->GetDenseEntities().empty();
         bool hasRevJoints = revArray && !revArray->GetDenseEntities().empty();
@@ -73,19 +120,22 @@ namespace Velox {
         bool hasGearJoints = gearArray && !gearArray->GetDenseEntities().empty();
         bool hasPulleyJoints = pulleyArray && !pulleyArray->GetDenseEntities().empty();
 
-        std::unordered_map<ContactPairKey, Vec2, ContactPairKeyHash> currentContacts;
-        std::unordered_map<ContactPairKey, bool, ContactPairKeyHash> currentSensors;
+        m_currentContacts.clear();
+        m_currentSensors.clear();
 
         for (int s = 0; s < subSteps; ++s) {
             // Snapshot velocity per sub-step so restitution acts on genuine approach velocity
-            #pragma omp parallel for schedule(static, 64)
-            for (int i = 0; i < nEntities; ++i) {
-                EntityID id = entities[i];
-                if (m_entityManager->HasComponent<MovementComponent>(id)) {
-                    auto& move = m_entityManager->GetComponent<MovementComponent>(id);
-                    move.PrevVelocity = move.Velocity;
-                    move.PrevAngularVelocity = move.AngularVelocity;
-                }
+            if (moveArrayStep && nEntities > 0) {
+                JobSystem::Get().ParallelFor(static_cast<uint32_t>(nEntities), 128u, [&](uint32_t start, uint32_t end, uint32_t) {
+                    for (uint32_t i = start; i < end; ++i) {
+                        EntityID id = entities[i];
+                        if (moveArrayStep->HasData(id)) {
+                            auto& move = moveArrayStep->GetData(id);
+                            move.PrevVelocity = move.Velocity;
+                            move.PrevAngularVelocity = move.AngularVelocity;
+                        }
+                    }
+                });
             }
 
             Integrate(subDt);
@@ -94,23 +144,26 @@ namespace Velox {
                 b->OnSolveConstraints(*m_entityManager, subDt);
             }
 
+            m_contacts.Clear();
             if (hasSoftBodies) SolveSoftBodies(subDt);
             SolveConstraints(subDt);
 
             // Accumulate contacts & sensors across sub-steps
             for (const auto& contact : m_contacts) {
-                EntityID a = std::min(contact.idA, contact.idB);
-                EntityID b = std::max(contact.idA, contact.idB);
+                bool swapped = contact.idA > contact.idB;
+                EntityID a = swapped ? contact.idB : contact.idA;
+                EntityID b = swapped ? contact.idA : contact.idB;
                 ContactPairKey key{a, b};
+                Vec2 orientedNormal = swapped ? (contact.normal * -1.0f) : contact.normal;
 
                 bool isSensor = false;
                 if (m_entityManager->HasComponent<ColliderComponent>(a) && m_entityManager->GetComponent<ColliderComponent>(a).IsSensor) isSensor = true;
                 if (m_entityManager->HasComponent<ColliderComponent>(b) && m_entityManager->GetComponent<ColliderComponent>(b).IsSensor) isSensor = true;
 
                 if (isSensor) {
-                    currentSensors[key] = true;
+                    m_currentSensors[key] = true;
                 } else {
-                    currentContacts[key] = contact.normal;
+                    m_currentContacts[key] = orientedNormal;
                 }
             }
 
@@ -122,10 +175,31 @@ namespace Velox {
             ResolveVelocities(subDt);
         }
 
-        // Island-level sleep propagation
-        for (const auto& kv : currentContacts) {
-            m_islandManager.Union(kv.first.idA, kv.first.idB);
+        // Island-level sleep propagation: union contacts AND active joints
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto unionDynamicPair = [&](EntityID a, EntityID b) {
+            bool aDyn = rbArray && rbArray->HasData(a) && !rbArray->GetData(a).IsStatic;
+            bool bDyn = rbArray && rbArray->HasData(b) && !rbArray->GetData(b).IsStatic;
+            if (aDyn && bDyn) {
+                m_islandManager.Union(static_cast<int32_t>(a), static_cast<int32_t>(b));
+            }
+        };
+
+        for (const auto& kv : m_currentContacts) {
+            unionDynamicPair(kv.first.idA, kv.first.idB);
         }
+        auto unionJointArray = [&](auto* arr) {
+            if (!arr) return;
+            for (EntityID jid : arr->GetDenseEntities()) {
+                const auto& j = arr->GetData(jid);
+                if (j.IsActive) unionDynamicPair(j.EntityA, j.EntityB);
+            }
+        };
+        unionJointArray(jointArray);
+        unionJointArray(revArray);
+        unionJointArray(prismArray);
+        unionJointArray(gearArray);
+        unionJointArray(pulleyArray);
 
         for (auto id : entities) {
             if (!m_entityManager->HasComponent<MovementComponent>(id)) continue;
@@ -133,21 +207,30 @@ namespace Velox {
             auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
             if (rb.IsStatic) continue;
 
-            float ke = 0.5f * rb.Mass * move.Velocity.MagnitudeSqr();
-            m_islandManager.AddKineticEnergy(id, ke);
+            float ke = 0.5f * rb.Mass * move.Velocity.MagnitudeSqr()
+                     + 0.5f * rb.Inertia * move.AngularVelocity * move.AngularVelocity;
+            m_islandManager.AddKineticEnergy(static_cast<int32_t>(id), ke);
         }
 
+        // Single-source sleep evaluation (once per frame, no double increment)
         for (auto id : entities) {
             auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
             if (rb.IsStatic || !rb.AllowSleep) continue;
             if (m_entityManager->HasComponent<SoftBodyComponent>(id)) continue;
 
-            // Also check if entity has collider with GroupId (softbody node)
+            // Also skip softbody nodes (GroupId != -1)
             if (m_entityManager->HasComponent<ColliderComponent>(id)) {
                 if (m_entityManager->GetComponent<ColliderComponent>(id).GroupId != -1) continue;
             }
 
-            if (m_islandManager.IsIslandSettled(id, 8.0f)) {
+            bool bodySlow = true;
+            if (m_entityManager->HasComponent<MovementComponent>(id)) {
+                const auto& move = m_entityManager->GetComponent<MovementComponent>(id);
+                bodySlow = (move.Velocity.MagnitudeSqr() < SLEEP_LINEAR_THRESHOLD * SLEEP_LINEAR_THRESHOLD)
+                        && (std::abs(move.AngularVelocity) < SLEEP_ANGULAR_THRESHOLD);
+            }
+
+            if (bodySlow && m_islandManager.IsIslandSettled(static_cast<int32_t>(id), 8.0f)) {
                 rb.SleepTimer += dt;
                 if (rb.SleepTimer >= SLEEP_TIME_THRESHOLD) {
                     rb.IsSleeping = true;
@@ -157,6 +240,8 @@ namespace Velox {
                         move.AngularVelocity = 0.0f;
                     }
                 }
+            } else {
+                rb.SleepTimer = 0.0f;
             }
         }
 
@@ -168,7 +253,7 @@ namespace Velox {
 
         // 1. Check Broken Contacts & Collision Ends (Wakes sleeping bodies when supporting objects move/disappear)
         for (const auto& kv : m_persistentContacts) {
-            if (currentContacts.find(kv.first) == currentContacts.end()) {
+            if (m_currentContacts.find(kv.first) == m_currentContacts.end()) {
                 WakeBody(kv.first.idA);
                 WakeBody(kv.first.idB);
                 if (m_collisionEndCb) {
@@ -179,7 +264,7 @@ namespace Velox {
 
         // 2. Check Collision Begins
         if (m_collisionBeginCb) {
-            for (const auto& kv : currentContacts) {
+            for (const auto& kv : m_currentContacts) {
                 if (m_persistentContacts.find(kv.first) == m_persistentContacts.end()) {
                     m_collisionBeginCb(kv.first.idA, kv.first.idB, kv.second.x, kv.second.y, m_collisionBeginUserData);
                 }
@@ -188,20 +273,20 @@ namespace Velox {
 
         // 3. Check Sensor Triggers (Enter / Exit)
         if (m_sensorCb) {
-            for (const auto& kv : currentSensors) {
+            for (const auto& kv : m_currentSensors) {
                 if (m_persistentSensors.find(kv.first) == m_persistentSensors.end()) {
                     m_sensorCb(kv.first.idA, kv.first.idB, true, m_sensorUserData); // Entered
                 }
             }
             for (const auto& kv : m_persistentSensors) {
-                if (currentSensors.find(kv.first) == currentSensors.end()) {
+                if (m_currentSensors.find(kv.first) == m_currentSensors.end()) {
                     m_sensorCb(kv.first.idA, kv.first.idB, false, m_sensorUserData); // Exited
                 }
             }
         }
 
-        m_persistentContacts = std::move(currentContacts);
-        m_persistentSensors = std::move(currentSensors);
+        m_persistentContacts.swap(m_currentContacts);
+        m_persistentSensors.swap(m_currentSensors);
     }
 
     /// Drives non-collision gameplay behaviours each frame: force fields, rotation
@@ -242,30 +327,35 @@ namespace Velox {
                 
                 Real dir = (rot.Direction == RotationDirection::Clockwise) ? 1.0f : -1.0f;
                 move.AngularVelocity = rot.Speed * dir;
+                if (std::abs(rot.Speed) > 1e-6f) {
+                    WakeBody(id);
+                }
             }
         }
 
-        // 3. Apply OscillationComponent
+        // 3. Apply OscillationComponent (Frequency in true Hz: omega = 2 * pi * f)
         for (auto id : oscEntities) {
             if (m_entityManager->HasComponent<TransformComponent>(id)) {
                 auto& osc = m_entityManager->GetComponent<OscillationComponent>(id);
                 auto& trans = m_entityManager->GetComponent<TransformComponent>(id);
                 
                 osc.TimeAccumulator += dt; 
+                Real omega = TWO_PI * osc.Frequency;
+                Real phase = osc.TimeAccumulator * omega;
                 
-                Real offset = std::sin(osc.TimeAccumulator * osc.Frequency) * osc.Amplitude;
+                Real offset = std::sin(phase) * osc.Amplitude;
                 trans.Position = osc.CenterPosition + osc.Axis * offset;
                 
                 // Update velocity so physics interactions work correctly
                 if (m_entityManager->HasComponent<MovementComponent>(id)) {
                     auto& move = m_entityManager->GetComponent<MovementComponent>(id);
-                    Real velMag = osc.Frequency * std::cos(osc.TimeAccumulator * osc.Frequency) * osc.Amplitude;
+                    Real velMag = omega * std::cos(phase) * osc.Amplitude;
                     move.Velocity = osc.Axis * velMag;
                 }
             }
         }
 
-        // 4. Apply ProjectileComponent (Face Velocity)
+        // 4. Apply ProjectileComponent (MaxSpeed + Face Velocity)
         for (auto id : projEntities) {
             if (m_entityManager->HasComponent<MovementComponent>(id) &&
                 m_entityManager->HasComponent<TransformComponent>(id)) {
@@ -273,11 +363,15 @@ namespace Velox {
                 auto& proj = m_entityManager->GetComponent<ProjectileComponent>(id);
                 auto& move = m_entityManager->GetComponent<MovementComponent>(id);
                 auto& trans = m_entityManager->GetComponent<TransformComponent>(id);
+
+                Real speedSqr = move.Velocity.MagnitudeSqr();
+                if (proj.MaxSpeed > 0.0f && speedSqr > proj.MaxSpeed * proj.MaxSpeed) {
+                    move.Velocity = move.Velocity * (proj.MaxSpeed / std::sqrt(speedSqr));
+                    speedSqr = proj.MaxSpeed * proj.MaxSpeed;
+                }
                 
-                if (proj.FaceVelocity) {
-                    if (move.Velocity.MagnitudeSqr() > 0.001f) {
-                        trans.Rotation = std::atan2(move.Velocity.y, move.Velocity.x);
-                    }
+                if (proj.FaceVelocity && speedSqr > 0.001f) {
+                    trans.Rotation = std::atan2(move.Velocity.y, move.Velocity.x);
                 }
             }
         }
@@ -308,6 +402,10 @@ namespace Velox {
                         
                         Real falloff = 1.0f - (dist / r);
                         Real forceMag = field.Strength * rb.Mass * falloff;
+                        if (std::abs(forceMag) > 1e-4f && rb.IsSleeping) {
+                            rb.IsSleeping = false;
+                            rb.SleepTimer = 0.0f;
+                        }
                         
                         switch (field.Type) {
                             case ForceFieldType::Inward:
@@ -333,61 +431,70 @@ namespace Velox {
         }
     }
 
-    void PhysicsSystem::UpdateBroadphase(Real dt) {
-        (void)dt;
+    void PhysicsSystem::PopulateSpatialHash() {
         m_spatialHash.Clear();
-        m_candidatePairs.Clear();
+        m_broadphaseAABBs.Clear();
 
         auto* colArray = m_entityManager->GetComponentArrayFast<ColliderComponent>();
         auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
-        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
         if (!colArray || !transArray) return;
 
         const auto& colliderEntities = colArray->GetDenseEntities();
         if (colliderEntities.empty()) return;
 
-        struct EntityAABB {
-            EntityID id;
-            AABB aabb;
-        };
-        std::vector<EntityAABB> entityAABBs;
-        entityAABBs.reserve(colliderEntities.size());
+        const size_t maxId = m_entityManager->GetMaxEntityID();
+        if (m_entityAABBs.Size() < maxId) {
+            m_entityAABBs.Resize(maxId + 256);
+        }
 
-        // 1. Populate FlatSpatialHash with fast AABB calculation
+        const Real sweepDt = 1.0f / 60.0f;
         for (EntityID id : colliderEntities) {
             if (!transArray->HasData(id)) continue;
 
             const auto& col = colArray->GetData(id);
             const auto& trans = transArray->GetData(id);
+            Vec2 worldCenter = trans.Position + col.CenterOffset;
 
             AABB aabb;
             switch (col.Type) {
                 case ColliderType::Circle: {
                     Real r = col.Data.Radius;
-                    aabb.min = trans.Position - Vec2(r, r);
-                    aabb.max = trans.Position + Vec2(r, r);
+                    aabb.min = worldCenter - Vec2(r, r);
+                    aabb.max = worldCenter + Vec2(r, r);
                     break;
                 }
                 case ColliderType::Box: {
                     Vec2 half = col.Data.BoxHalfExtents;
-                    Real cosA = std::abs(std::cos(trans.Rotation));
-                    Real sinA = std::abs(std::sin(trans.Rotation));
-                    Real ex = half.x * cosA + half.y * sinA;
-                    Real ey = half.x * sinA + half.y * cosA;
-                    aabb.min = trans.Position - Vec2(ex, ey);
-                    aabb.max = trans.Position + Vec2(ex, ey);
+                    if (std::abs(trans.Rotation) < 1e-4f) {
+                        aabb.min = worldCenter - half;
+                        aabb.max = worldCenter + half;
+                    } else {
+                        Real cosA = std::abs(std::cos(trans.Rotation));
+                        Real sinA = std::abs(std::sin(trans.Rotation));
+                        Real ex = half.x * cosA + half.y * sinA;
+                        Real ey = half.x * sinA + half.y * cosA;
+                        aabb.min = worldCenter - Vec2(ex, ey);
+                        aabb.max = worldCenter + Vec2(ex, ey);
+                    }
                     break;
                 }
                 case ColliderType::Polygon: {
                     if (col.Vertices.empty()) {
-                        aabb.min = trans.Position;
-                        aabb.max = trans.Position;
+                        aabb.min = worldCenter;
+                        aabb.max = worldCenter;
                     } else {
-                        Vec2 first = trans.Position + col.Vertices[0].Rotate(trans.Rotation);
+                        Real cosR = std::cos(trans.Rotation);
+                        Real sinR = std::sin(trans.Rotation);
+                        auto xform = [&](const Vec2& v) -> Vec2 {
+                            return { worldCenter.x + v.x * cosR - v.y * sinR,
+                                     worldCenter.y + v.x * sinR + v.y * cosR };
+                        };
+                        Vec2 first = xform(col.Vertices[0]);
                         aabb.min = first;
                         aabb.max = first;
                         for (size_t i = 1; i < col.Vertices.size(); ++i) {
-                            Vec2 worldV = trans.Position + col.Vertices[i].Rotate(trans.Rotation);
+                            Vec2 worldV = xform(col.Vertices[i]);
                             aabb.min.x = std::min(aabb.min.x, worldV.x);
                             aabb.min.y = std::min(aabb.min.y, worldV.y);
                             aabb.max.x = std::max(aabb.max.x, worldV.x);
@@ -414,29 +521,52 @@ namespace Velox {
                 }
             }
 
-            entityAABBs.push_back({id, aabb});
+            // Expand dynamic AABBs along velocity for swept CCD & sub-step motion
+            if (moveArray && moveArray->HasData(id)) {
+                const Vec2& v = moveArray->GetData(id).Velocity;
+                Real dx = v.x * sweepDt;
+                Real dy = v.y * sweepDt;
+                if (dx < 0.0f) aabb.min.x += dx; else aabb.max.x += dx;
+                if (dy < 0.0f) aabb.min.y += dy; else aabb.max.y += dy;
+            }
+            aabb.min.x -= 1.0f; aabb.min.y -= 1.0f;
+            aabb.max.x += 1.0f; aabb.max.y += 1.0f;
+
+            m_entityAABBs[id] = aabb;
+            m_broadphaseAABBs.PushBack({id, aabb});
             m_spatialHash.Insert(id, aabb.min, aabb.max);
         }
+        m_spatialHash.Build();
+    }
 
-        // 2. Query candidate pairs using FlatSpatialHash with fast deduplication stamp
-        static std::vector<uint32_t> queryStamps(16384, 0);
-        static uint32_t queryToken = 1;
+    void PhysicsSystem::UpdateBroadphase(Real dt) {
+        (void)dt;
+        m_candidatePairs.Clear();
+        PopulateSpatialHash();
+        if (m_broadphaseAABBs.IsEmpty()) return;
 
-        for (const auto& ea : entityAABBs) {
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        const size_t maxId = m_entityManager->GetMaxEntityID();
+        if (m_queryStamps.Size() < maxId) {
+            m_queryStamps.Resize(maxId + 256);
+        }
+
+        // Query candidate pairs via Compact CSR FlatSpatialHash with exact AABB pre-filtering
+        for (size_t i = 0; i < m_broadphaseAABBs.Size(); ++i) {
+            const auto& ea = m_broadphaseAABBs[i];
             EntityID idA = ea.id;
             bool isAStatic = rbArray && rbArray->HasData(idA) && rbArray->GetData(idA).IsStatic;
-            uint32_t token = ++queryToken;
+            uint32_t token = ++m_queryToken;
             if (token == 0) {
-                std::fill(queryStamps.begin(), queryStamps.end(), 0);
-                token = ++queryToken;
+                std::memset(m_queryStamps.Data(), 0, m_queryStamps.Size() * sizeof(uint32_t));
+                token = ++m_queryToken;
             }
 
             m_spatialHash.Query(ea.aabb.min, ea.aabb.max, [&](uint32_t userData) {
                 EntityID idB = userData;
-                if (idA < idB) {
-                    if (idB >= queryStamps.size()) queryStamps.resize(idB + 4096, 0);
-                    if (queryStamps[idB] != token) {
-                        queryStamps[idB] = token;
+                if (idA < idB && m_queryStamps[idB] != token) {
+                    m_queryStamps[idB] = token;
+                    if (ea.aabb.Overlaps(m_entityAABBs[idB])) {
                         bool isBStatic = rbArray && rbArray->HasData(idB) && rbArray->GetData(idB).IsStatic;
                         if (!isAStatic || !isBStatic) {
                             m_candidatePairs.PushBack({idA, idB});
@@ -448,67 +578,364 @@ namespace Velox {
         }
     }
 
-    /// XPBD prediction step: applies damping and gravity, then integrates velocity
-    /// and position forward by `dt` for every non-static dynamic body.
-    void PhysicsSystem::Integrate(Real dt) {
-        const auto& entities = m_entityManager->GetEntitiesWithComponent<RigidBodyComponent>();
-        const int n = static_cast<int>(entities.size());
+    /// Partition candidate collision pairs and distance joints into conflict-free
+    /// graph color batches (O(E) bitmask greedy coloring) so every batch can execute
+    /// in parallel across Velox::JobSystem with zero data races and deterministic order.
+    void PhysicsSystem::BuildConstraintBatches() {
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        const size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), 1024);
+        if (m_entityColorMask.Size() < maxIdCap) {
+            m_entityColorMask.Resize(maxIdCap + 1024);
+        }
 
-        #pragma omp parallel for schedule(static, 64)
-        for (int i = 0; i < n; ++i) {
-            EntityID id = entities[i];
-            if (!m_entityManager->HasComponent<TransformComponent>(id) ||
-                !m_entityManager->HasComponent<MovementComponent>(id)) continue;
+        // --- 1. Color Candidate Collision Pairs ---
+        const size_t numPairs = m_candidatePairs.Size();
+        m_numActiveColors = 0;
+        m_colorOffsets.fill(0);
 
-            auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
-            if (rb.IsStatic || rb.IsSleeping) continue;
+        if (numPairs > 0) {
+            std::memset(m_entityColorMask.Data(), 0, maxIdCap * sizeof(uint64_t));
+            m_pairColors.Resize(numPairs);
+            m_coloredPairs.Resize(numPairs);
 
-            auto& transform = m_entityManager->GetComponent<TransformComponent>(id);
-            auto& move = m_entityManager->GetComponent<MovementComponent>(id);
+            std::array<uint32_t, MAX_GRAPH_COLORS + 1> counts{};
+            for (size_t i = 0; i < numPairs; ++i) {
+                EntityID a = m_candidatePairs[i].first;
+                EntityID b = m_candidatePairs[i].second;
+                bool aStatic = !rbArray || !rbArray->HasData(a) || rbArray->GetData(a).IsStatic;
+                bool bStatic = !rbArray || !rbArray->HasData(b) || rbArray->GetData(b).IsStatic;
 
-            // Store current state for XPBD velocity derivation (this is sub-step local)
-            move.PrevPosition = transform.Position;
-            move.PrevRotation = transform.Rotation;
-
-            // Apply Gravity (Directional Gravity Vector)
-            move.Force += m_gravity * rb.Mass;
-
-            // XPBD Prediction (Euler step)
-            Vec2 acceleration = move.Force * rb.InverseMass;
-            move.Velocity += acceleration * dt;
-            transform.Position += move.Velocity * dt;
-            
-            if (rb.FixedRotation) {
-                move.AngularVelocity = 0.0f;
-            } else {
-                Real angularAccel = move.Torque * rb.InverseInertia;
-                move.AngularVelocity += angularAccel * dt;
-                transform.Rotation += move.AngularVelocity * dt;
+                uint64_t mask = (aStatic ? 0ULL : m_entityColorMask[a]) |
+                                (bStatic ? 0ULL : m_entityColorMask[b]);
+                uint64_t freeMask = ~mask;
+                uint32_t color = MAX_GRAPH_COLORS; // overflow serial bucket
+                if (freeMask != 0ULL) {
+                    color = static_cast<uint32_t>(std::countr_zero(freeMask));
+                    uint64_t bit = 1ULL << color;
+                    if (!aStatic) m_entityColorMask[a] |= bit;
+                    if (!bStatic) m_entityColorMask[b] |= bit;
+                    if (color + 1 > m_numActiveColors) m_numActiveColors = color + 1;
+                }
+                m_pairColors[i] = color;
+                counts[color]++;
             }
 
-            // Reset force accumulations
-            move.Force = Vec2(0,0);
-            move.Torque = 0.0f;
+            uint32_t running = 0;
+            for (uint32_t c = 0; c <= MAX_GRAPH_COLORS; ++c) {
+                m_colorOffsets[c] = running;
+                running += counts[c];
+            }
+            m_colorOffsets[MAX_GRAPH_COLORS + 1] = running;
+
+            std::array<uint32_t, MAX_GRAPH_COLORS + 1> cursor{};
+            for (uint32_t c = 0; c <= MAX_GRAPH_COLORS; ++c) cursor[c] = m_colorOffsets[c];
+            for (size_t i = 0; i < numPairs; ++i) {
+                uint32_t c = m_pairColors[i];
+                m_coloredPairs[cursor[c]++] = m_candidatePairs[i];
+            }
+        }
+
+        // --- 2. Color Active Distance Joints ---
+        m_numJointColors = 0;
+        m_jointColorOffsets.fill(0);
+        auto* jointArray = m_entityManager->GetComponentArrayFast<JointComponent>();
+        if (jointArray && !jointArray->GetDenseEntities().empty()) {
+            const auto& jointIds = jointArray->GetDenseEntities();
+            const size_t numJoints = jointIds.size();
+            std::memset(m_entityColorMask.Data(), 0, maxIdCap * sizeof(uint64_t));
+            m_jointColors.Resize(numJoints);
+            m_coloredJoints.Resize(numJoints);
+
+            std::array<uint32_t, MAX_GRAPH_COLORS + 1> jCounts{};
+            for (size_t i = 0; i < numJoints; ++i) {
+                EntityID jid = jointIds[i];
+                const auto& j = jointArray->GetData(jid);
+                if (!j.IsActive) {
+                    m_jointColors[i] = MAX_GRAPH_COLORS + 1; // skipped
+                    continue;
+                }
+                EntityID a = j.EntityA;
+                EntityID b = j.EntityB;
+                bool aStatic = !rbArray || !rbArray->HasData(a) || rbArray->GetData(a).IsStatic;
+                bool bStatic = !rbArray || !rbArray->HasData(b) || rbArray->GetData(b).IsStatic;
+
+                uint64_t mask = (aStatic || a >= maxIdCap ? 0ULL : m_entityColorMask[a]) |
+                                (bStatic || b >= maxIdCap ? 0ULL : m_entityColorMask[b]);
+                uint64_t freeMask = ~mask;
+                uint32_t color = MAX_GRAPH_COLORS;
+                if (freeMask != 0ULL) {
+                    color = static_cast<uint32_t>(std::countr_zero(freeMask));
+                    uint64_t bit = 1ULL << color;
+                    if (!aStatic && a < maxIdCap) m_entityColorMask[a] |= bit;
+                    if (!bStatic && b < maxIdCap) m_entityColorMask[b] |= bit;
+                    if (color + 1 > m_numJointColors) m_numJointColors = color + 1;
+                }
+                m_jointColors[i] = color;
+                jCounts[color]++;
+            }
+
+            uint32_t running = 0;
+            for (uint32_t c = 0; c <= MAX_GRAPH_COLORS; ++c) {
+                m_jointColorOffsets[c] = running;
+                running += jCounts[c];
+            }
+            m_jointColorOffsets[MAX_GRAPH_COLORS + 1] = running;
+
+            std::array<uint32_t, MAX_GRAPH_COLORS + 1> jCursor{};
+            for (uint32_t c = 0; c <= MAX_GRAPH_COLORS; ++c) jCursor[c] = m_jointColorOffsets[c];
+            for (size_t i = 0; i < numJoints; ++i) {
+                uint32_t c = m_jointColors[i];
+                if (c <= MAX_GRAPH_COLORS) {
+                    m_coloredJoints[jCursor[c]++] = jointIds[i];
+                }
+            }
         }
     }
 
-    // Forward declaration of polygon vertex helper for the lambdas
-    static void GetPolygonWorldVertices(const TransformComponent& trans, const ColliderComponent& col, std::vector<Vec2>& outVertices);
+    /// XPBD prediction step: applies damping and gravity, then integrates velocity
+    /// and position forward by `dt` for every non-static dynamic body (8-wide AVX2 SoA batching).
+    void PhysicsSystem::Integrate(Real dt) {
+        const auto& entities = m_entityManager->GetEntitiesWithComponent<RigidBodyComponent>();
+        const uint32_t n = static_cast<uint32_t>(entities.size());
+        if (n == 0) return;
 
-    /// Broadphase (spatial hash) + narrowphase collision detection and positional
-    /// correction, followed by distance-joint (and joint motor) solving. Populates
-    /// m_contacts, which ResolveVelocities() later consumes for impulse response.
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
+        auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
+        if (!rbArray || !transArray || !moveArray) return;
+
+        const Real gx = m_gravity.x;
+        const Real gy = m_gravity.y;
+
+        JobSystem::Get().ParallelFor(n, 128u, [&](uint32_t start, uint32_t end, uint32_t) {
+#if VELOX_USE_AVX2
+            const __m256 vDt = _mm256_set1_ps(dt);
+            const __m256 vGx = _mm256_set1_ps(gx);
+            const __m256 vGy = _mm256_set1_ps(gy);
+
+            alignas(32) float px[8], py[8], vx[8], vy[8], fx[8], fy[8], invM[8], mass[8];
+            EntityID batchIds[8];
+            int lane = 0;
+
+            auto flushBatch = [&]() {
+                if (lane == 0) return;
+                if (lane == 8) {
+                    __m256 mPx = _mm256_load_ps(px);
+                    __m256 mPy = _mm256_load_ps(py);
+                    __m256 mVx = _mm256_load_ps(vx);
+                    __m256 mVy = _mm256_load_ps(vy);
+                    __m256 mFx = _mm256_add_ps(_mm256_load_ps(fx), _mm256_mul_ps(vGx, _mm256_load_ps(mass)));
+                    __m256 mFy = _mm256_add_ps(_mm256_load_ps(fy), _mm256_mul_ps(vGy, _mm256_load_ps(mass)));
+                    __m256 mInvM = _mm256_load_ps(invM);
+
+                    mVx = _mm256_add_ps(mVx, _mm256_mul_ps(_mm256_mul_ps(mFx, mInvM), vDt));
+                    mVy = _mm256_add_ps(mVy, _mm256_mul_ps(_mm256_mul_ps(mFy, mInvM), vDt));
+                    mPx = _mm256_add_ps(mPx, _mm256_mul_ps(mVx, vDt));
+                    mPy = _mm256_add_ps(mPy, _mm256_mul_ps(mVy, vDt));
+
+                    _mm256_store_ps(px, mPx);
+                    _mm256_store_ps(py, mPy);
+                    _mm256_store_ps(vx, mVx);
+                    _mm256_store_ps(vy, mVy);
+                } else {
+                    for (int k = 0; k < lane; ++k) {
+                        float ax = (fx[k] + gx * mass[k]) * invM[k];
+                        float ay = (fy[k] + gy * mass[k]) * invM[k];
+                        vx[k] += ax * dt;
+                        vy[k] += ay * dt;
+                        px[k] += vx[k] * dt;
+                        py[k] += vy[k] * dt;
+                    }
+                }
+                for (int k = 0; k < lane; ++k) {
+                    EntityID bid = batchIds[k];
+                    auto& tr = transArray->GetData(bid);
+                    auto& mv = moveArray->GetData(bid);
+                    tr.Position.x = px[k];
+                    tr.Position.y = py[k];
+                    mv.Velocity.x = vx[k];
+                    mv.Velocity.y = vy[k];
+                }
+                lane = 0;
+            };
+
+            for (uint32_t i = start; i < end; ++i) {
+                EntityID id = entities[i];
+                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
+
+                auto& rb = rbArray->GetData(id);
+                if (rb.IsStatic || rb.IsSleeping) continue;
+
+                auto& transform = transArray->GetData(id);
+                auto& move = moveArray->GetData(id);
+
+                move.PrevPosition = transform.Position;
+                move.PrevRotation = transform.Rotation;
+
+                if (rb.FixedRotation) {
+                    move.AngularVelocity = 0.0f;
+                } else {
+                    Real angularAccel = move.Torque * rb.InverseInertia;
+                    move.AngularVelocity += angularAccel * dt;
+                    transform.Rotation += move.AngularVelocity * dt;
+                }
+
+                batchIds[lane] = id;
+                px[lane] = transform.Position.x;
+                py[lane] = transform.Position.y;
+                vx[lane] = move.Velocity.x;
+                vy[lane] = move.Velocity.y;
+                fx[lane] = move.Force.x;
+                fy[lane] = move.Force.y;
+                invM[lane] = rb.InverseMass;
+                mass[lane] = rb.Mass;
+
+                move.Force = Vec2(0.0f, 0.0f);
+                move.Torque = 0.0f;
+
+                if (++lane == 8) flushBatch();
+            }
+            flushBatch();
+#else
+            for (uint32_t i = start; i < end; ++i) {
+                EntityID id = entities[i];
+                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
+
+                auto& rb = rbArray->GetData(id);
+                if (rb.IsStatic || rb.IsSleeping) continue;
+
+                auto& transform = transArray->GetData(id);
+                auto& move = moveArray->GetData(id);
+
+                move.PrevPosition = transform.Position;
+                move.PrevRotation = transform.Rotation;
+
+                move.Force += m_gravity * rb.Mass;
+
+                Vec2 acceleration = move.Force * rb.InverseMass;
+                move.Velocity += acceleration * dt;
+                transform.Position += move.Velocity * dt;
+                
+                if (rb.FixedRotation) {
+                    move.AngularVelocity = 0.0f;
+                } else {
+                    Real angularAccel = move.Torque * rb.InverseInertia;
+                    move.AngularVelocity += angularAccel * dt;
+                    transform.Rotation += move.AngularVelocity * dt;
+                }
+
+                move.Force = Vec2(0,0);
+                move.Torque = 0.0f;
+            }
+#endif
+        });
+    }
+
+    // Forward declaration of zero-allocation polygon vertex helper
+    static void GetPolygonWorldVertices(const TransformComponent& trans, const ColliderComponent& col, FixedArray<Vec2, 64>& outVertices);
+
+    // Exact Sutherland-Hodgman 2-point contact manifold clipping for convex polygons/boxes.
+    // `normal` points from B toward A (ContactInfo contract).
+    static uint8_t ClipPolygonManifold(const Vec2* vertsA, size_t countA,
+                                       const Vec2* vertsB, size_t countB,
+                                       const Vec2& normalBtoA,
+                                       std::array<Vec2, 4>& outContacts) {
+        if (countA < 2 || countB < 2) return 0;
+
+        auto findBestFace = [](const Vec2* verts, size_t count, const Vec2& dir, Vec2& v1, Vec2& v2) {
+            Real bestDot = -1e30f;
+            size_t bestIdx = 0;
+            for (size_t i = 0; i < count; ++i) {
+                Real d = verts[i].Dot(dir);
+                if (d > bestDot) {
+                    bestDot = d;
+                    bestIdx = i;
+                }
+            }
+            size_t prevIdx = (bestIdx + count - 1) % count;
+            size_t nextIdx = (bestIdx + 1) % count;
+            Vec2 v = verts[bestIdx];
+            Vec2 vPrev = verts[prevIdx];
+            Vec2 vNext = verts[nextIdx];
+            Vec2 l = (v - vNext).Normalized();
+            Vec2 r = (v - vPrev).Normalized();
+            if (r.Dot(dir) <= l.Dot(dir)) {
+                v1 = vPrev;
+                v2 = v;
+            } else {
+                v1 = v;
+                v2 = vNext;
+            }
+        };
+
+        auto clipSegment = [](const Vec2& a, const Vec2& b, const Vec2& clipNormal, Real offset, Vec2 out[2]) -> int {
+            int numOut = 0;
+            Real d1 = clipNormal.Dot(a) - offset;
+            Real d2 = clipNormal.Dot(b) - offset;
+            if (d1 >= 0.0f) out[numOut++] = a;
+            if (d2 >= 0.0f) out[numOut++] = b;
+            if (d1 * d2 < 0.0f) {
+                Real alpha = d1 / (d1 - d2);
+                out[numOut++] = a + (b - a) * alpha;
+            }
+            return numOut;
+        };
+
+        // Face on B most aligned with +normal (B -> A), face on A most aligned with -normal (A -> B)
+        Vec2 b1, b2, a1, a2;
+        findBestFace(vertsB, countB, normalBtoA, b1, b2);
+        findBestFace(vertsA, countA, normalBtoA * -1.0f, a1, a2);
+
+        Vec2 eB = (b2 - b1).Normalized();
+        Vec2 eA = (a2 - a1).Normalized();
+
+        // Reference edge is the one more perpendicular to the collision normal
+        Vec2 refV1, refV2, incV1, incV2;
+        Vec2 refOutNormal;
+        if (std::abs(eB.Dot(normalBtoA)) <= std::abs(eA.Dot(normalBtoA))) {
+            refV1 = b1; refV2 = b2;
+            incV1 = a1; incV2 = a2;
+            refOutNormal = normalBtoA;
+        } else {
+            refV1 = a1; refV2 = a2;
+            incV1 = b1; incV2 = b2;
+            refOutNormal = normalBtoA * -1.0f;
+        }
+
+        Vec2 refDir = (refV2 - refV1).Normalized();
+        Vec2 clipped1[2];
+        int n1 = clipSegment(incV1, incV2, refDir, refDir.Dot(refV1), clipped1);
+        if (n1 < 2) return 0;
+
+        Vec2 clipped2[2];
+        int n2 = clipSegment(clipped1[0], clipped1[1], refDir * -1.0f, -refDir.Dot(refV2), clipped2);
+        if (n2 < 2) return 0;
+
+        Real refMax = refOutNormal.Dot(refV1);
+        uint8_t count = 0;
+        for (int i = 0; i < n2; ++i) {
+            if (refOutNormal.Dot(clipped2[i]) <= refMax + 0.05f && count < 4) {
+                outContacts[count++] = clipped2[i];
+            }
+        }
+        return count;
+    }
+
+    /// Broadphase (spatial hash) + parallel graph-colored narrowphase collision detection
+    /// and positional correction, followed by graph-colored distance-joint solving.
+    /// Populates m_contacts and m_contactColorOffsets for parallel ResolveVelocities().
     void PhysicsSystem::SolveConstraints(Real dt) {
-        m_contacts.Clear();
-
         auto* colArray = m_entityManager->GetComponentArrayFast<ColliderComponent>();
         auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
         auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
+        auto* matArray = m_entityManager->GetComponentArrayFast<PhysicalMaterialComponent>();
         if (!colArray || !transArray || !rbArray) return;
 
         // Narrowphase entry point: resolves one candidate pair by dispatching to the
         // shape-specific solver below based on each entity's ColliderType.
-        auto ResolveCollision = [&](EntityID idA, EntityID idB) {
+        // Writes detected contacts into `outContacts` (thread-local chunk buffer or m_contacts).
+        auto ResolveCollision = [&](EntityID idA, EntityID idB, PodVector<ContactInfo>& outContacts) {
             auto& colA = colArray->GetData(idA);
             auto& colB = colArray->GetData(idB);
 
@@ -523,31 +950,44 @@ namespace Velox {
 
             // Circle vs Circle: distance-based overlap test with proportional positional correction.
             auto ResolveCircleCircle = [&]() {
-                Vec2 n = transA.Position - transB.Position;
+                Vec2 posA = transA.Position + colA.CenterOffset;
+                Vec2 posB = transB.Position + colB.CenterOffset;
+                Vec2 n = posA - posB;
                 Real radiusSum = colA.Data.Radius + colB.Data.Radius;
                 Real distSqr = n.MagnitudeSqr();
 
                 if (distSqr >= radiusSum * radiusSum) {
                     // Continuous Collision Detection (Swept TOI) only for fast moving circles
-                    auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
                     Vec2 vA = (moveArray && moveArray->HasData(idA)) ? moveArray->GetData(idA).Velocity : Vec2(0, 0);
                     Vec2 vB = (moveArray && moveArray->HasData(idB)) ? moveArray->GetData(idB).Velocity : Vec2(0, 0);
                     Real relSpeedSqr = (vA - vB).MagnitudeSqr();
 
                     if (relSpeedSqr * (dt * dt) > radiusSum * radiusSum * 0.25f) {
-                        TOIResult toi = SweptCircleCircle(transA.Position - vA * dt, vA, colA.Data.Radius,
-                                                          transB.Position - vB * dt, vB, colB.Data.Radius, dt);
+                        TOIResult toi = SweptCircleCircle(posA - vA * dt, vA, colA.Data.Radius,
+                                                          posB - vB * dt, vB, colB.Data.Radius, dt);
                         if (toi.hit && toi.toi >= 0.0f && toi.toi <= dt) {
-                            Vec2 hitPosA = (transA.Position - vA * dt) + vA * toi.toi;
-                            Vec2 hitPosB = (transB.Position - vB * dt) + vB * toi.toi;
+                            Vec2 hitPosA = (posA - vA * dt) + vA * toi.toi;
+                            Vec2 hitPosB = (posB - vB * dt) + vB * toi.toi;
                             Vec2 sweptN = hitPosA - hitPosB;
                             Real sDist = sweptN.Magnitude();
                             if (sDist > 1e-5f) sweptN = sweptN * (1.0f / sDist);
                             else sweptN = Vec2(0, -1);
 
-                            if (!rbA.IsStatic) transA.Position = hitPosA + sweptN * 0.5f;
-                            if (!rbB.IsStatic) transB.Position = hitPosB - sweptN * 0.5f;
-                            m_contacts.PushBack({idA, idB, sweptN, 0.5f, {hitPosB + sweptN * colB.Data.Radius}});
+                            if (colA.IsSensor || colB.IsSensor) {
+                                outContacts.PushBack({idA, idB, sweptN, 0.5f, {hitPosB + sweptN * colB.Data.Radius}, 0.0f});
+                                return;
+                            }
+
+                            if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
+                            if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
+
+                            Real w1 = rbA.InverseMass;
+                            Real w2 = rbB.InverseMass;
+                            Real invSum = w1 + w2;
+                            Real lambda = (invSum > 0.0f) ? (0.5f / invSum) : 0.0f;
+                            if (!rbA.IsStatic) transA.Position = (hitPosA - colA.CenterOffset) + sweptN * (lambda * w1);
+                            if (!rbB.IsStatic) transB.Position = (hitPosB - colB.CenterOffset) - sweptN * (lambda * w2);
+                            outContacts.PushBack({idA, idB, sweptN, 0.5f, {hitPosB + sweptN * colB.Data.Radius}, lambda});
                             return;
                         }
                     }
@@ -559,53 +999,55 @@ namespace Velox {
                     n = n * (1.0f / dist);
                     Real rawPen = radiusSum - dist;
                     Real e = 0.5f;
-                    if (m_entityManager->HasComponent<PhysicalMaterialComponent>(idA) &&
-                        m_entityManager->HasComponent<PhysicalMaterialComponent>(idB)) {
-                        e = std::min(m_entityManager->GetComponent<PhysicalMaterialComponent>(idA).Restitution,
-                                     m_entityManager->GetComponent<PhysicalMaterialComponent>(idB).Restitution);
+                    if (matArray && matArray->HasData(idA) && matArray->HasData(idB)) {
+                        e = std::min(matArray->GetData(idA).Restitution,
+                                     matArray->GetData(idB).Restitution);
                     }
                     // For pure elastic collisions, use full penetration; otherwise apply contact slop and relaxation
                     Real penetration = (e >= 0.95f) ? rawPen : std::max(0.0f, rawPen - 0.1f) * 0.8f;
 
-                    // Wake up bodies only on genuine contact
-                    if (rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                    if (rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
-                    
                     if (colA.IsSensor || colB.IsSensor) {
-                        m_contacts.PushBack({idA, idB, n, rawPen, {transB.Position + n * colB.Data.Radius}});
+                        outContacts.PushBack({idA, idB, n, rawPen, {posB + n * colB.Data.Radius}, 0.0f});
                         return;
+                    }
+
+                    // Wake up bodies only on genuine contact (above slop or hit by awake body)
+                    if (rawPen > 0.1f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
+                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
+                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
                     }
                     
                     Real w1 = rbA.InverseMass;
                     Real w2 = rbB.InverseMass;
                     if (w1 + w2 == 0.0f) return;
 
-                    Vec2 dx = n * (penetration / (w1 + w2));
+                    Real lambda = penetration / (w1 + w2);
+                    Vec2 dx = n * lambda;
                     
                     if (!rbA.IsStatic) transA.Position += dx * w1;
                     if (!rbB.IsStatic) transB.Position -= dx * w2;
 
-                    m_contacts.PushBack({idA, idB, n, rawPen, {transB.Position + n * colB.Data.Radius}});
+                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / (w1 + w2)) : lambda;
+                    outContacts.PushBack({idA, idB, n, rawPen, {posB + n * colB.Data.Radius}, contactLambda});
                 }
             };
 
             // Circle vs Box: clamps the circle center into the box's local space to find
             // the closest surface point, then treats it as a circle-vs-point test.
             auto ResolveCircleBox = [&](EntityID circleID, EntityID boxID) {
-                auto& cCol = m_entityManager->GetComponent<ColliderComponent>(circleID);
-                auto& cTrans = m_entityManager->GetComponent<TransformComponent>(circleID);
-                auto& cRb = m_entityManager->GetComponent<RigidBodyComponent>(circleID);
+                auto& cCol = colArray->GetData(circleID);
+                auto& cTrans = transArray->GetData(circleID);
+                auto& cRb = rbArray->GetData(circleID);
 
-                auto& bCol = m_entityManager->GetComponent<ColliderComponent>(boxID);
-                auto& bTrans = m_entityManager->GetComponent<TransformComponent>(boxID);
-                auto& bRb = m_entityManager->GetComponent<RigidBodyComponent>(boxID);
+                auto& bCol = colArray->GetData(boxID);
+                auto& bTrans = transArray->GetData(boxID);
+                auto& bRb = rbArray->GetData(boxID);
 
                 Vec2 circlePos = cTrans.Position + cCol.CenterOffset;
                 Vec2 boxPos = bTrans.Position + bCol.CenterOffset;
                 Vec2 boxHalf = bCol.Data.BoxHalfExtents;
 
                 // Swept CCD for high-speed bullets / circles vs static or dynamic boxes
-                auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
                 Vec2 cV = (moveArray && moveArray->HasData(circleID)) ? moveArray->GetData(circleID).Velocity : Vec2(0, 0);
                 Vec2 bV = (moveArray && moveArray->HasData(boxID)) ? moveArray->GetData(boxID).Velocity : Vec2(0, 0);
                 Real relSpeedSqr = (cV - bV).MagnitudeSqr();
@@ -617,16 +1059,25 @@ namespace Velox {
                                                    boxPos - bV * dt, bV, boxHalf, bTrans.Rotation,
                                                    dt, sweptNorm);
                     if (toi.hit && toi.toi >= 0.0f && toi.toi <= dt) {
-                        Vec2 hitPos = (circlePos - cV * dt) + cV * toi.toi + sweptNorm * 0.5f;
-                        if (!cCol.IsSensor && !bCol.IsSensor) {
-                            if (!cRb.IsStatic) cTrans.Position = hitPos - cCol.CenterOffset;
-                            if (moveArray && moveArray->HasData(circleID)) {
-                                auto& mv = moveArray->GetData(circleID);
-                                Real vn = mv.Velocity.Dot(sweptNorm);
-                                if (vn < 0.0f) mv.Velocity -= sweptNorm * vn;
-                            }
+                        Vec2 hitPosC = (circlePos - cV * dt) + cV * toi.toi;
+                        Vec2 hitPosB = (boxPos - bV * dt) + bV * toi.toi;
+
+                        if (cCol.IsSensor || bCol.IsSensor) {
+                            outContacts.PushBack({circleID, boxID, sweptNorm, 0.5f, {hitPosC - sweptNorm * cCol.Data.Radius}, 0.0f});
+                            return;
                         }
-                        m_contacts.PushBack({circleID, boxID, sweptNorm, 0.5f, {hitPos - sweptNorm * cCol.Data.Radius}});
+
+                        if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
+                        if (!bRb.IsStatic && bRb.IsSleeping) { bRb.IsSleeping = false; bRb.SleepTimer = 0.0f; }
+
+                        Real w1 = cRb.InverseMass;
+                        Real w2 = bRb.InverseMass;
+                        Real invSum = w1 + w2;
+                        Real lambda = (invSum > 0.0f) ? (0.5f / invSum) : 0.0f;
+                        if (!cRb.IsStatic) cTrans.Position = (hitPosC - cCol.CenterOffset) + sweptNorm * (lambda * w1);
+                        if (!bRb.IsStatic) bTrans.Position = (hitPosB - bCol.CenterOffset) - sweptNorm * (lambda * w2);
+
+                        outContacts.PushBack({circleID, boxID, sweptNorm, 0.5f, {hitPosC - sweptNorm * cCol.Data.Radius}, lambda});
                         return;
                     }
                 }
@@ -668,30 +1119,35 @@ namespace Velox {
                     }
                     Real penetration = std::max(0.0f, rawPen - 0.1f) * 0.8f;
 
-                    // Wake up bodies on contact
-                    if (cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                    if (bRb.IsSleeping) { bRb.IsSleeping = false; bRb.SleepTimer = 0.0f; }
-
                     if (cCol.IsSensor || bCol.IsSensor) {
-                        m_contacts.PushBack({circleID, boxID, n, rawPen, {closestWorld}});
+                        outContacts.PushBack({circleID, boxID, n, rawPen, {closestWorld}, 0.0f});
                         return;
+                    }
+
+                    // Wake up bodies on genuine contact
+                    if (rawPen > 0.1f || (!cRb.IsStatic && !cRb.IsSleeping) || (!bRb.IsStatic && !bRb.IsSleeping)) {
+                        if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
+                        if (!bRb.IsStatic && bRb.IsSleeping) { bRb.IsSleeping = false; bRb.SleepTimer = 0.0f; }
                     }
 
                     Real w1 = cRb.InverseMass;
                     Real w2 = bRb.InverseMass;
                     if (w1 + w2 == 0.0f) return;
 
-                    Vec2 correction = n * (penetration / (w1 + w2));
+                    Real lambda = penetration / (w1 + w2);
+                    Vec2 correction = n * lambda;
                     
                     if (!cRb.IsStatic) cTrans.Position += correction * w1;
                     if (!bRb.IsStatic) bTrans.Position -= correction * w2;
 
-                    m_contacts.PushBack({circleID, boxID, n, rawPen, {closestWorld}});
+                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / (w1 + w2)) : lambda;
+                    outContacts.PushBack({circleID, boxID, n, rawPen, {closestWorld}, contactLambda});
                 }
             };
 
-            // Box vs Box: SAT over each box's two face normals, with a corner-containment
-            // pass to build a contact manifold once the minimum-translation axis is known.
+            // Box vs Box: SAT over each box's two face normals, with exact
+            // Sutherland-Hodgman edge clipping for contact manifolds.
+            // Contact normal strictly points from B toward A (ContactInfo contract).
             auto ResolveBoxBox = [&]() {
                 Vec2 posA = transA.Position + colA.CenterOffset;
                 Vec2 posB = transB.Position + colB.CenterOffset;
@@ -703,13 +1159,13 @@ namespace Velox {
 
                 // Direct AABB Fast-Path for unrotated boxes (eliminates 4 trig calls and 4-axis SAT loops)
                 if (std::abs(rotA) < 1e-4f && std::abs(rotB) < 1e-4f) {
-                    Vec2 delta = posB - posA;
+                    Vec2 delta = posA - posB; // B -> A
                     Real ox = (halfA.x + halfB.x) - std::abs(delta.x);
                     if (ox <= 0.0f) return;
                     Real oy = (halfA.y + halfB.y) - std::abs(delta.y);
                     if (oy <= 0.0f) return;
 
-                    Vec2 n;
+                    Vec2 n; // Points from B toward A
                     Real penetration;
 
                     if (ox < oy) {
@@ -728,7 +1184,7 @@ namespace Velox {
                         Real minBY = posB.y - halfB.y, maxBY = posB.y + halfB.y;
                         Real minY = std::max(minAY, minBY);
                         Real maxY = std::min(maxAY, maxBY);
-                        Real contactX = delta.x > 0.0f ? (posA.x + halfA.x) : (posA.x - halfA.x);
+                        Real contactX = delta.x < 0.0f ? (posA.x + halfA.x) : (posA.x - halfA.x);
                         contactPoints[0] = Vec2(contactX, minY);
                         contactPoints[1] = Vec2(contactX, maxY);
                         count = (minY == maxY) ? 1 : 2;
@@ -737,19 +1193,21 @@ namespace Velox {
                         Real minBX = posB.x - halfB.x, maxBX = posB.x + halfB.x;
                         Real minX = std::max(minAX, minBX);
                         Real maxX = std::min(maxAX, maxBX);
-                        Real contactY = delta.y > 0.0f ? (posA.y + halfA.y) : (posA.y - halfA.y);
+                        Real contactY = delta.y < 0.0f ? (posA.y + halfA.y) : (posA.y - halfA.y);
                         contactPoints[0] = Vec2(minX, contactY);
                         contactPoints[1] = Vec2(maxX, contactY);
                         count = (minX == maxX) ? 1 : 2;
                     }
 
-                    // Wake up bodies on genuine contact
-                    if (rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                    if (rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
-
                     if (colA.IsSensor || colB.IsSensor) {
-                        m_contacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count));
+                        outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, 0.0f));
                         return;
+                    }
+
+                    // Wake up bodies only on genuine overlap beyond slop or moving awake contact
+                    if (penetration > 0.05f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
+                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
+                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
                     }
 
                     Real w1 = rbA.InverseMass;
@@ -758,10 +1216,11 @@ namespace Velox {
 
                     Real rawPen = penetration;
                     Real effPen = std::max(0.0f, rawPen - 0.05f) * 0.9f;
+                    Real lambda = effPen / (w1 + w2);
 
-                    Vec2 correction = n * (effPen / (w1 + w2));
-                    if (!rbA.IsStatic) transA.Position -= correction * w1;
-                    if (!rbB.IsStatic) transB.Position += correction * w2;
+                    Vec2 correction = n * lambda;
+                    if (!rbA.IsStatic) transA.Position += correction * w1;
+                    if (!rbB.IsStatic) transB.Position -= correction * w2;
 
                     // Stabilization: when unrotated boxes are stacked on a flat horizontal surface,
                     // damp micro-rotational drift to prevent artificial toppling
@@ -770,7 +1229,8 @@ namespace Velox {
                         if (!rbB.IsStatic && std::abs(transB.Rotation) < 0.02f) transB.Rotation *= 0.9f;
                     }
 
-                    m_contacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count));
+                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / (w1 + w2)) : lambda;
+                    outContacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count, contactLambda));
                     return;
                 }
 
@@ -789,7 +1249,7 @@ namespace Velox {
                     Vec2 axis = axes[i];
                     Real rA = halfA.x * std::abs(axis.Dot(axes[0])) + halfA.y * std::abs(axis.Dot(axes[1]));
                     Real rB = halfB.x * std::abs(axis.Dot(axes[2])) + halfB.y * std::abs(axis.Dot(axes[3]));
-                    Real dist = std::abs((posB - posA).Dot(axis));
+                    Real dist = std::abs((posA - posB).Dot(axis));
                     Real overlap = (rA + rB) - dist;
 
                     if (overlap <= 0) {
@@ -800,74 +1260,65 @@ namespace Velox {
                     if (overlap < minOverlap) {
                         minOverlap = overlap;
                         mtvAxis = axis;
-                        if ((posB - posA).Dot(axis) < 0) mtvAxis = mtvAxis * -1.0f;
+                        if ((posA - posB).Dot(axis) < 0) mtvAxis = mtvAxis * -1.0f; // Points B -> A
                     }
                 }
 
                 if (collision) {
-                    Vec2 n = mtvAxis;
+                    Vec2 n = mtvAxis; // Points B -> A
                     Real rawPen = minOverlap;
                     Real penetration = std::max(0.0f, rawPen - 0.1f) * 0.8f;
 
-                    // Contact point generation (zero heap allocation stack buffer)
+                    Vec2 cornersA[4] = {
+                        posA + axes[0] * halfA.x + axes[1] * halfA.y,
+                        posA - axes[0] * halfA.x + axes[1] * halfA.y,
+                        posA - axes[0] * halfA.x - axes[1] * halfA.y,
+                        posA + axes[0] * halfA.x - axes[1] * halfA.y
+                    };
+                    Vec2 cornersB[4] = {
+                        posB + axes[2] * halfB.x + axes[3] * halfB.y,
+                        posB - axes[2] * halfB.x + axes[3] * halfB.y,
+                        posB - axes[2] * halfB.x - axes[3] * halfB.y,
+                        posB + axes[2] * halfB.x - axes[3] * halfB.y
+                    };
+
                     std::array<Vec2, 4> contactPoints{};
-                    uint8_t count = 0;
-                    
-                    auto GetBoxCorners = [](const Vec2& center, const Vec2& half, Real rotation) -> std::array<Vec2, 4> {
-                        std::array<Vec2, 4> corners{};
-                        Vec2 uX(std::cos(rotation), std::sin(rotation));
-                        Vec2 uY(-std::sin(rotation), std::cos(rotation));
-                        corners[0] = center + uX * half.x + uY * half.y;
-                        corners[1] = center - uX * half.x + uY * half.y;
-                        corners[2] = center - uX * half.x - uY * half.y;
-                        corners[3] = center + uX * half.x - uY * half.y;
-                        return corners;
-                    };
-
-                    auto IsPointInBox = [](const Vec2& pt, const Vec2& center, const Vec2& half, Real rotation) {
-                        Vec2 rel = pt - center;
-                        Vec2 local = rel.Rotate(-rotation);
-                        return std::abs(local.x) <= half.x + 0.1f && std::abs(local.y) <= half.y + 0.1f;
-                    };
-
-                    auto cornersA = GetBoxCorners(posA, halfA, rotA);
-                    auto cornersB = GetBoxCorners(posB, halfB, rotB);
-
-                    for (const auto& pt : cornersA) {
-                        if (IsPointInBox(pt, posB, halfB, rotB) && count < 4) {
-                            contactPoints[count++] = pt;
-                        }
-                    }
-                    for (const auto& pt : cornersB) {
-                        if (IsPointInBox(pt, posA, halfA, rotA) && count < 4) {
-                            contactPoints[count++] = pt;
-                        }
-                    }
-
+                    uint8_t count = ClipPolygonManifold(cornersA, 4, cornersB, 4, n, contactPoints);
                     if (count == 0) {
-                        contactPoints[0] = (posA + posB) * 0.5f;
+                        // Deeply embedded vertex fallback: pick deepest vertex of A in B
+                        Real minProj = 1e30f;
+                        Vec2 deepest = cornersA[0];
+                        for (int k = 0; k < 4; ++k) {
+                            Real p = cornersA[k].Dot(n);
+                            if (p < minProj) { minProj = p; deepest = cornersA[k]; }
+                        }
+                        contactPoints[0] = deepest;
                         count = 1;
                     }
 
-                    // Wake up bodies on contact
-                    if (rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                    if (rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
-
                     if (colA.IsSensor || colB.IsSensor) {
-                        m_contacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count));
+                        outContacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count, 0.0f));
                         return;
+                    }
+
+                    // Wake up bodies on genuine overlap beyond slop or moving awake contact
+                    if (rawPen > 0.05f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
+                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
+                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
                     }
 
                     Real w1 = rbA.InverseMass;
                     Real w2 = rbB.InverseMass;
                     if (w1 + w2 == 0.0f) return;
 
-                    Vec2 correction = n * (penetration / (w1 + w2));
+                    Real lambda = penetration / (w1 + w2);
+                    Vec2 correction = n * lambda;
                     
-                    if (!rbA.IsStatic) transA.Position -= correction * w1;
-                    if (!rbB.IsStatic) transB.Position += correction * w2;
+                    if (!rbA.IsStatic) transA.Position += correction * w1;
+                    if (!rbB.IsStatic) transB.Position -= correction * w2;
 
-                    m_contacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count));
+                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / (w1 + w2)) : lambda;
+                    outContacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count, contactLambda));
                 }
             };
 
@@ -875,16 +1326,16 @@ namespace Velox {
             // A segment has no volume, so SAT is unreliable - instead we test the signed
             // distance of every polygon vertex from the segment's half-plane.
             auto SATPolygonVsSegment = [&](EntityID polyID, EntityID chainID, Vec2 segA, Vec2 segB) {
-                auto& pCol = m_entityManager->GetComponent<ColliderComponent>(polyID);
-                auto& pTrans = m_entityManager->GetComponent<TransformComponent>(polyID);
-                auto& pRb = m_entityManager->GetComponent<RigidBodyComponent>(polyID);
-                auto& pMove = m_entityManager->GetComponent<MovementComponent>(polyID);
+                auto& pCol = colArray->GetData(polyID);
+                auto& cCol = colArray->GetData(chainID);
+                auto& pTrans = transArray->GetData(polyID);
+                auto& pRb = rbArray->GetData(polyID);
 
                 if (pRb.IsStatic) return;
 
-                std::vector<Vec2> polyVerts;
+                FixedArray<Vec2, 64> polyVerts;
                 GetPolygonWorldVertices(pTrans, pCol, polyVerts);
-                if (polyVerts.empty()) return;
+                if (polyVerts.IsEmpty()) return;
 
                 // --- Step 1: Compute the outward segment normal ---
                 // Screen-space: Y increases DOWNWARD.
@@ -897,14 +1348,12 @@ namespace Velox {
                 Vec2 n = Vec2(segDir.y, -segDir.x); // outward normal, pointing "up" in screen space
 
                 // --- Step 2: Find the support vertex (deepest penetrating vertex) ---
-                // Signed distance of vertex v from the segment line:
-                //   sep = n · (v - segA)
-                // Negative sep means the vertex is on the "inside" (below the surface).
-                Real deepestSep = 0.0f;        // only care about penetrations (negative values)
+                Real deepestSep = 0.0f;
                 Vec2 deepestVert = polyVerts[0];
                 bool anyPenetrating = false;
 
-                for (const auto& v : polyVerts) {
+                for (size_t i = 0; i < polyVerts.Size(); ++i) {
+                    const auto& v = polyVerts[i];
                     Real sep = n.Dot(v - segA);
                     if (sep < deepestSep) {
                         deepestSep = sep;
@@ -913,86 +1362,84 @@ namespace Velox {
                     }
                 }
 
-                if (!anyPenetrating) return; // all vertices above the surface
-
-                if (pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
+                if (!anyPenetrating) return;
 
                 // --- Step 3: Check the contact point is within the segment's extent ---
-                // Project the deepest vertex onto the segment to get the contact point.
                 Vec2 relVert = deepestVert - segA;
                 Real t = relVert.Dot(segDir);
-                if (t < -5.0f || t > segLen + 5.0f) return; // outside this segment, skip
+                if (t < -5.0f || t > segLen + 5.0f) return;
 
                 // --- Step 4: Resolve ---
-                Real penetration = -deepestSep; // positive depth
+                Real penetration = -deepestSep;
+                Vec2 contactPt = segA + segDir * std::max(0.0f, std::min(t, segLen));
 
-                // Positional correction: push body out along normal
-                pTrans.Position += n * penetration;
-
-                // Velocity correction: bounce/damp velocity into surface
-                Real velAlongN = pMove.Velocity.Dot(n);
-                if (velAlongN < 0.0f) {
-                    Real restitution = 0.3f;
-                    pMove.Velocity += n * (-(1.0f + restitution) * velAlongN);
+                if (pCol.IsSensor || cCol.IsSensor) {
+                    outContacts.PushBack({polyID, chainID, n, penetration, {contactPt}, 0.0f});
+                    return;
                 }
 
-                Vec2 contactPt = segA + segDir * std::max(0.0f, std::min(t, segLen));
-                m_contacts.PushBack({polyID, chainID, n, penetration, {contactPt}});
+                if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
+
+                // Positional correction: push body out along normal (velocity is derived by XPBD)
+                pTrans.Position += n * penetration;
+                Real lambda = (pRb.InverseMass > 0.0f) ? (penetration / pRb.InverseMass) : 0.0f;
+                outContacts.PushBack({polyID, chainID, n, penetration, {contactPt}, lambda});
             };
 
-            // SAT solver helper for Convex Polygons
+            // SAT solver helper for Convex Polygons (zero-heap stack buffers + exact clipping)
             auto ResolvePolygonPolygon = [&](EntityID idA, EntityID idB, bool isAChain = false, bool isBChain = false) {
-                auto& colA_ref = m_entityManager->GetComponent<ColliderComponent>(idA);
-                auto& colB_ref = m_entityManager->GetComponent<ColliderComponent>(idB);
-                auto& transA_ref = m_entityManager->GetComponent<TransformComponent>(idA);
-                auto& transB_ref = m_entityManager->GetComponent<TransformComponent>(idB);
-                auto& rbA_ref = m_entityManager->GetComponent<RigidBodyComponent>(idA);
-                auto& rbB_ref = m_entityManager->GetComponent<RigidBodyComponent>(idB);
+                auto& colA_ref = colArray->GetData(idA);
+                auto& colB_ref = colArray->GetData(idB);
+                auto& transA_ref = transArray->GetData(idA);
+                auto& transB_ref = transArray->GetData(idB);
+                auto& rbA_ref = rbArray->GetData(idA);
+                auto& rbB_ref = rbArray->GetData(idB);
 
-                std::vector<Vec2> vertsA, vertsB;
+                FixedArray<Vec2, 64> vertsA, vertsB;
                 GetPolygonWorldVertices(transA_ref, colA_ref, vertsA);
                 GetPolygonWorldVertices(transB_ref, colB_ref, vertsB);
 
-                if (vertsA.empty() || vertsB.empty()) return;
+                if (vertsA.IsEmpty() || vertsB.IsEmpty()) return;
 
                 Real minOverlap = 100000.0f;
                 Vec2 mtvAxis;
 
-                // Build axis normals for SAT
-                std::vector<Vec2> axes;
+                // Build axis normals for SAT on stack
+                FixedArray<Vec2, 128> axes;
                 if (!isAChain) {
-                    for (size_t i = 0; i < vertsA.size(); ++i) {
-                        Vec2 edge = vertsA[(i + 1) % vertsA.size()] - vertsA[i];
-                        Vec2 norm = Vec2(-edge.y, edge.x).Normalized();
-                        axes.push_back(norm);
+                    for (size_t i = 0; i < vertsA.Size() && !axes.IsFull(); ++i) {
+                        Vec2 edge = vertsA[(i + 1) % vertsA.Size()] - vertsA[i];
+                        Real len = edge.Magnitude();
+                        if (len > 1e-6f) axes.PushBack(Vec2(-edge.y / len, edge.x / len));
                     }
                 } else {
-                    for (size_t i = 0; i < vertsA.size() - 1; ++i) {
+                    for (size_t i = 0; i + 1 < vertsA.Size() && !axes.IsFull(); ++i) {
                         Vec2 edge = vertsA[i + 1] - vertsA[i];
-                        Vec2 norm = Vec2(-edge.y, edge.x).Normalized();
-                        axes.push_back(norm);
+                        Real len = edge.Magnitude();
+                        if (len > 1e-6f) axes.PushBack(Vec2(-edge.y / len, edge.x / len));
                     }
                 }
                 if (!isBChain) {
-                    for (size_t i = 0; i < vertsB.size(); ++i) {
-                        Vec2 edge = vertsB[(i + 1) % vertsB.size()] - vertsB[i];
-                        Vec2 norm = Vec2(-edge.y, edge.x).Normalized();
-                        axes.push_back(norm);
+                    for (size_t i = 0; i < vertsB.Size() && !axes.IsFull(); ++i) {
+                        Vec2 edge = vertsB[(i + 1) % vertsB.Size()] - vertsB[i];
+                        Real len = edge.Magnitude();
+                        if (len > 1e-6f) axes.PushBack(Vec2(-edge.y / len, edge.x / len));
                     }
                 } else {
-                    for (size_t i = 0; i < vertsB.size() - 1; ++i) {
+                    for (size_t i = 0; i + 1 < vertsB.Size() && !axes.IsFull(); ++i) {
                         Vec2 edge = vertsB[i + 1] - vertsB[i];
-                        Vec2 norm = Vec2(-edge.y, edge.x).Normalized();
-                        axes.push_back(norm);
+                        Real len = edge.Magnitude();
+                        if (len > 1e-6f) axes.PushBack(Vec2(-edge.y / len, edge.x / len));
                     }
                 }
 
-                for (const auto& axis : axes) {
+                for (size_t ai = 0; ai < axes.Size(); ++ai) {
+                    const auto& axis = axes[ai];
                     // Project vertsA
                     Real minA = axis.Dot(vertsA[0]);
                     Real maxA = minA;
-                    for (const auto& v : vertsA) {
-                        Real p = axis.Dot(v);
+                    for (size_t i = 1; i < vertsA.Size(); ++i) {
+                        Real p = axis.Dot(vertsA[i]);
                         if (p < minA) minA = p;
                         if (p > maxA) maxA = p;
                     }
@@ -1000,8 +1447,8 @@ namespace Velox {
                     // Project vertsB
                     Real minB = axis.Dot(vertsB[0]);
                     Real maxB = minB;
-                    for (const auto& v : vertsB) {
-                        Real p = axis.Dot(v);
+                    for (size_t i = 1; i < vertsB.Size(); ++i) {
+                        Real p = axis.Dot(vertsB[i]);
                         if (p < minB) minB = p;
                         if (p > maxB) maxB = p;
                     }
@@ -1015,50 +1462,59 @@ namespace Velox {
                     }
                 }
 
-                Vec2 centerA = transA_ref.Position;
-                Vec2 centerB = transB_ref.Position;
+                Vec2 centerA = transA_ref.Position + colA_ref.CenterOffset;
+                Vec2 centerB = transB_ref.Position + colB_ref.CenterOffset;
                 if (mtvAxis.Dot(centerA - centerB) < 0.0f) {
                     mtvAxis = mtvAxis * -1.0f;
                 }
 
-                Vec2 n = mtvAxis;
+                Vec2 n = mtvAxis; // Points B -> A
                 Real penetration = minOverlap;
 
-                // Wake up bodies on contact
-                if (rbA_ref.IsSleeping) { rbA_ref.IsSleeping = false; rbA_ref.SleepTimer = 0.0f; }
-                if (rbB_ref.IsSleeping) { rbB_ref.IsSleeping = false; rbB_ref.SleepTimer = 0.0f; }
+                std::array<Vec2, 4> contactPoints{};
+                uint8_t count = ClipPolygonManifold(vertsA.Data(), vertsA.Size(), vertsB.Data(), vertsB.Size(), n, contactPoints);
+                if (count == 0) {
+                    Real minProj = 1e30f;
+                    Vec2 deepest = vertsA[0];
+                    for (size_t k = 0; k < vertsA.Size(); ++k) {
+                        Real p = vertsA[k].Dot(n);
+                        if (p < minProj) { minProj = p; deepest = vertsA[k]; }
+                    }
+                    contactPoints[0] = deepest;
+                    count = 1;
+                }
 
                 if (colA_ref.IsSensor || colB_ref.IsSensor) {
-                    m_contacts.PushBack({idA, idB, n, penetration, {(centerA + centerB)*0.5f}});
+                    outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, 0.0f));
                     return;
                 }
+
+                // Wake up bodies on contact
+                if (!rbA_ref.IsStatic && rbA_ref.IsSleeping) { rbA_ref.IsSleeping = false; rbA_ref.SleepTimer = 0.0f; }
+                if (!rbB_ref.IsStatic && rbB_ref.IsSleeping) { rbB_ref.IsSleeping = false; rbB_ref.SleepTimer = 0.0f; }
 
                 Real w1 = rbA_ref.InverseMass;
                 Real w2 = rbB_ref.InverseMass;
                 if (w1 + w2 == 0.0f) return;
 
-                Vec2 correction = n * (penetration / (w1 + w2));
+                Real lambda = penetration / (w1 + w2);
+                Vec2 correction = n * lambda;
                 if (!rbA_ref.IsStatic) transA_ref.Position += correction * w1;
                 if (!rbB_ref.IsStatic) transB_ref.Position -= correction * w2;
 
-                m_contacts.PushBack({idA, idB, n, penetration, {(centerA + centerB)*0.5f}});
+                outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, lambda));
             };
 
-            // Circle vs Polygon/Chain. Chains are tested as a sequence of open segments
-            // (closest-point-on-segment); closed polygons use SAT with an extra axis
-            // toward the circle's closest vertex to catch corner cases.
+            // Circle vs Polygon/Chain. Chains are world-space open segments;
+            // closed polygons use SAT with an extra axis toward the circle's closest vertex.
             auto ResolveCirclePolygon = [&](EntityID circleID, EntityID polyID, bool isChain = false) {
-                auto& cCol = m_entityManager->GetComponent<ColliderComponent>(circleID);
-                auto& cTrans = m_entityManager->GetComponent<TransformComponent>(circleID);
-                auto& cRb = m_entityManager->GetComponent<RigidBodyComponent>(circleID);
+                auto& cCol = colArray->GetData(circleID);
+                auto& cTrans = transArray->GetData(circleID);
+                auto& cRb = rbArray->GetData(circleID);
 
-                auto& pCol = m_entityManager->GetComponent<ColliderComponent>(polyID);
-                auto& pTrans = m_entityManager->GetComponent<TransformComponent>(polyID);
-                auto& pRb = m_entityManager->GetComponent<RigidBodyComponent>(polyID);
-
-                std::vector<Vec2> verts;
-                GetPolygonWorldVertices(pTrans, pCol, verts);
-                if (verts.empty()) return;
+                auto& pCol = colArray->GetData(polyID);
+                auto& pTrans = transArray->GetData(polyID);
+                auto& pRb = rbArray->GetData(polyID);
 
                 Vec2 circleCenter = cTrans.Position + cCol.CenterOffset;
                 Real radius = cCol.Data.Radius;
@@ -1083,66 +1539,73 @@ namespace Velox {
                         Vec2 n = toCircle / dist;
                         Real penetration = radius - dist;
 
-                        // Wake up bodies on contact
-                        if (cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                        if (pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
-
                         if (cCol.IsSensor || pCol.IsSensor) {
-                            m_contacts.PushBack({circleID, polyID, n, penetration, {closestPoint}});
+                            outContacts.PushBack({circleID, polyID, n, penetration, {closestPoint}, 0.0f});
                             return;
                         }
+
+                        // Wake up bodies on contact
+                        if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
+                        if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
 
                         Real w1 = cRb.InverseMass;
                         Real w2 = pRb.InverseMass;
                         if (w1 + w2 == 0.0f) return;
 
-                        Vec2 correction = n * (penetration / (w1 + w2));
+                        Real lambda = penetration / (w1 + w2);
+                        Vec2 correction = n * lambda;
                         if (!cRb.IsStatic) cTrans.Position += correction * w1;
                         if (!pRb.IsStatic) pTrans.Position -= correction * w2;
 
-                        m_contacts.PushBack({circleID, polyID, n, penetration, {closestPoint}});
+                        outContacts.PushBack({circleID, polyID, n, penetration, {closestPoint}, lambda});
                     }
                 };
 
                 if (isChain) {
-                    for (size_t i = 0; i + 1 < verts.size(); ++i) {
-                        ResolveCircleSegment(verts[i], verts[i+1]);
+                    // Chain vertices are strictly world-space
+                    for (size_t i = 0; i + 1 < pCol.Vertices.size(); ++i) {
+                        ResolveCircleSegment(pCol.Vertices[i], pCol.Vertices[i + 1]);
                     }
                 } else {
+                    FixedArray<Vec2, 64> verts;
+                    GetPolygonWorldVertices(pTrans, pCol, verts);
+                    if (verts.IsEmpty()) return;
+
                     Real minOverlap = 100000.0f;
                     Vec2 mtvAxis;
 
                     // SAT Axes: Polygon edge normals + normal from circle center to closest vertex
-                    std::vector<Vec2> axes;
-                    for (size_t i = 0; i < verts.size(); ++i) {
-                        Vec2 edge = verts[(i + 1) % verts.size()] - verts[i];
-                        Vec2 norm = Vec2(-edge.y, edge.x).Normalized();
-                        axes.push_back(norm);
+                    FixedArray<Vec2, 65> axes;
+                    for (size_t i = 0; i < verts.Size() && axes.Size() < 64; ++i) {
+                        Vec2 edge = verts[(i + 1) % verts.Size()] - verts[i];
+                        Real len = edge.Magnitude();
+                        if (len > 1e-6f) axes.PushBack(Vec2(-edge.y / len, edge.x / len));
                     }
 
-                    // Normal to closest vertex
-                    float minV = 1e9f;
-                    Vec2 closestVert;
-                    for (const auto& v : verts) {
-                        float dist = (v - circleCenter).MagnitudeSqr();
+                    // Normal to closest vertex (guarded against zero-length vector)
+                    Real minV = 1e30f;
+                    Vec2 closestVert = verts[0];
+                    for (size_t i = 0; i < verts.Size(); ++i) {
+                        Real dist = (verts[i] - circleCenter).MagnitudeSqr();
                         if (dist < minV) {
                             minV = dist;
-                            closestVert = v;
+                            closestVert = verts[i];
                         }
                     }
-                    axes.push_back((circleCenter - closestVert).Normalized());
+                    if (minV > 1e-8f) {
+                        axes.PushBack((circleCenter - closestVert) * (1.0f / std::sqrt(minV)));
+                    }
 
-                    for (const auto& axis : axes) {
-                        // Project circle
+                    for (size_t ai = 0; ai < axes.Size(); ++ai) {
+                        const auto& axis = axes[ai];
                         Real cCenter = axis.Dot(circleCenter);
                         Real minC = cCenter - radius;
                         Real maxC = cCenter + radius;
 
-                        // Project polygon
                         Real minP = axis.Dot(verts[0]);
                         Real maxP = minP;
-                        for (const auto& v : verts) {
-                            Real p = axis.Dot(v);
+                        for (size_t i = 1; i < verts.Size(); ++i) {
+                            Real p = axis.Dot(verts[i]);
                             if (p < minP) minP = p;
                             if (p > maxP) maxP = p;
                         }
@@ -1156,31 +1619,33 @@ namespace Velox {
                         }
                     }
 
-                    if (mtvAxis.Dot(circleCenter - pTrans.Position) < 0.0f) {
+                    Vec2 polyCenter = pTrans.Position + pCol.CenterOffset;
+                    if (mtvAxis.Dot(circleCenter - polyCenter) < 0.0f) {
                         mtvAxis = mtvAxis * -1.0f;
                     }
 
                     Vec2 n = mtvAxis;
                     Real penetration = minOverlap;
 
-                    // Wake up bodies on contact
-                    if (cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                    if (pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
-
                     if (cCol.IsSensor || pCol.IsSensor) {
-                        m_contacts.PushBack({circleID, polyID, n, penetration, {circleCenter - n * radius}});
+                        outContacts.PushBack({circleID, polyID, n, penetration, {circleCenter - n * radius}, 0.0f});
                         return;
                     }
+
+                    // Wake up bodies on contact
+                    if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
+                    if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
 
                     Real w1 = cRb.InverseMass;
                     Real w2 = pRb.InverseMass;
                     if (w1 + w2 == 0.0f) return;
 
-                    Vec2 correction = n * (penetration / (w1 + w2));
+                    Real lambda = penetration / (w1 + w2);
+                    Vec2 correction = n * lambda;
                     if (!cRb.IsStatic) cTrans.Position += correction * w1;
                     if (!pRb.IsStatic) pTrans.Position -= correction * w2;
 
-                    m_contacts.PushBack({circleID, polyID, n, penetration, {circleCenter - n * radius}});
+                    outContacts.PushBack({circleID, polyID, n, penetration, {circleCenter - n * radius}, lambda});
                 }
             };
 
@@ -1277,32 +1742,80 @@ namespace Velox {
             }
         };
 
-        // Resolve overlaps using cached candidate pairs (Zero-heap iteration)
-        const size_t numPairs = m_candidatePairs.Size();
-        for (size_t p = 0; p < numPairs; ++p) {
-            const auto& pair = m_candidatePairs[p];
-            ResolveCollision(pair.first, pair.second);
+        // Resolve overlaps using conflict-free graph color batches via Velox::JobSystem
+        // Every color batch has disjoint dynamic entities -> zero data races, deterministic merge.
+        m_contactColorOffsets.fill(static_cast<uint32_t>(m_contacts.Size()));
+        constexpr uint32_t PAIR_GRAIN = 32u;
+        const bool canParallel = JobSystem::Get().GetThreadCount() > 1;
+
+        for (uint32_t c = 0; c < m_numActiveColors; ++c) {
+            const uint32_t begin = m_colorOffsets[c];
+            const uint32_t end = m_colorOffsets[c + 1];
+            const uint32_t count = end - begin;
+            m_contactColorOffsets[c] = static_cast<uint32_t>(m_contacts.Size());
+
+            if (count == 0) continue;
+
+            if (canParallel && count >= PAIR_GRAIN * 2u) {
+                const uint32_t numChunks = JobSystem::ComputeChunkCount(count, PAIR_GRAIN);
+                if (m_chunkContacts.size() < numChunks) {
+                    m_chunkContacts.resize(numChunks);
+                }
+                for (uint32_t k = 0; k < numChunks; ++k) {
+                    m_chunkContacts[k].Clear();
+                }
+
+                JobSystem::Get().ParallelFor(count, PAIR_GRAIN, [&](uint32_t s, uint32_t e, uint32_t chunkIdx) {
+                    auto& localBuf = m_chunkContacts[chunkIdx];
+                    for (uint32_t idx = s; idx < e; ++idx) {
+                        const auto& pair = m_coloredPairs[begin + idx];
+                        ResolveCollision(pair.first, pair.second, localBuf);
+                    }
+                });
+
+                // Deterministic merge in ascending chunk order (1-thread == N-thread bit-exact)
+                for (uint32_t k = 0; k < numChunks; ++k) {
+                    const auto& localBuf = m_chunkContacts[k];
+                    for (size_t ci = 0; ci < localBuf.Size(); ++ci) {
+                        m_contacts.PushBack(localBuf[ci]);
+                    }
+                }
+            } else {
+                for (uint32_t idx = begin; idx < end; ++idx) {
+                    const auto& pair = m_coloredPairs[idx];
+                    ResolveCollision(pair.first, pair.second, m_contacts);
+                }
+            }
         }
 
-        // --- Solve Distance/Joint Constraints ---
-        const auto& jointEntities = m_entityManager->GetEntitiesWithComponent<JointComponent>();
-        if (jointEntities.empty()) return;
+        // Overflow serial bucket (hub bodies with >64 simultaneous pairs)
+        m_contactColorOffsets[m_numActiveColors] = static_cast<uint32_t>(m_contacts.Size());
+        const uint32_t overflowBegin = m_colorOffsets[MAX_GRAPH_COLORS];
+        const uint32_t overflowEnd = m_colorOffsets[MAX_GRAPH_COLORS + 1];
+        for (uint32_t idx = overflowBegin; idx < overflowEnd; ++idx) {
+            const auto& pair = m_coloredPairs[idx];
+            ResolveCollision(pair.first, pair.second, m_contacts);
+        }
+        m_contactColorOffsets[m_numActiveColors + 1] = static_cast<uint32_t>(m_contacts.Size());
 
-        for (auto id : jointEntities) {
-            auto& joint = m_entityManager->GetComponent<JointComponent>(id);
-            if (!joint.IsActive) continue;
+        // --- Solve Distance/Joint Constraints (Graph-Colored Parallel Batches) ---
+        auto* jointArray = m_entityManager->GetComponentArrayFast<JointComponent>();
+        if (!jointArray || jointArray->GetDenseEntities().empty()) return;
+
+        auto solveOneJoint = [&](EntityID id) {
+            auto& joint = jointArray->GetData(id);
+            if (!joint.IsActive) return;
 
             EntityID idA = joint.EntityA;
             EntityID idB = joint.EntityB;
 
-            if (!m_entityManager->HasComponent<TransformComponent>(idA) ||
-                !m_entityManager->HasComponent<TransformComponent>(idB)) continue;
+            if (!transArray->HasData(idA) || !transArray->HasData(idB) ||
+                !rbArray->HasData(idA) || !rbArray->HasData(idB)) return;
 
-            auto& transA = m_entityManager->GetComponent<TransformComponent>(idA);
-            auto& transB = m_entityManager->GetComponent<TransformComponent>(idB);
-            
-            auto& rbA = m_entityManager->GetComponent<RigidBodyComponent>(idA);
-            auto& rbB = m_entityManager->GetComponent<RigidBodyComponent>(idB);
+            auto& transA = transArray->GetData(idA);
+            auto& transB = transArray->GetData(idB);
+            auto& rbA = rbArray->GetData(idA);
+            auto& rbB = rbArray->GetData(idB);
 
             // Anchors in world space
             Vec2 rA = joint.LocalAnchorA.Rotate(transA.Rotation);
@@ -1313,61 +1826,72 @@ namespace Velox {
 
             Vec2 dir = pA - pB;
             Real dist = dir.Magnitude();
-            if (dist < 0.0001f) continue;
+            if (dist < 0.0001f) return;
 
             Vec2 n = dir / dist;
             Real C = dist - joint.TargetDistance;
 
             Real w1 = rbA.InverseMass;
             Real w2 = rbB.InverseMass;
+            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
             
             Real rAxn = rA.x * n.y - rA.y * n.x;
             Real rBxn = rB.x * n.y - rB.y * n.x;
-            Real w1_rot = rbA.InverseInertia * rAxn * rAxn;
-            Real w2_rot = rbB.InverseInertia * rBxn * rBxn;
+            Real w1_rot = invIA * rAxn * rAxn;
+            Real w2_rot = invIB * rBxn * rBxn;
 
             Real denominator = w1 + w2 + w1_rot + w2_rot + (joint.Compliance / (dt * dt));
-            if (denominator < 0.0001f) continue;
+            if (denominator < 0.0001f) return;
 
             Real lambda = -C / denominator;
 
             if (!rbA.IsStatic) {
                 transA.Position += n * (lambda * w1);
-                transA.Rotation += lambda * rbA.InverseInertia * rAxn;
+                if (!rbA.FixedRotation) transA.Rotation += lambda * invIA * rAxn;
             }
             if (!rbB.IsStatic) {
                 transB.Position -= n * (lambda * w2);
-                transB.Rotation -= lambda * rbB.InverseInertia * rBxn;
+                if (!rbB.FixedRotation) transB.Rotation -= lambda * invIB * rBxn;
             }
 
             // --- Joint Motor Solver (Angular Constraint) ---
             if (joint.EnableMotor) {
-                // Rel angular velocity target
-                Real wLinkA = rbA.InverseInertia;
-                Real wLinkB = rbB.InverseInertia;
-                Real sumInvI = wLinkA + wLinkB;
+                Real sumInvI = invIA + invIB;
                 if (sumInvI > 0.0001f) {
-                    Real w1_ang = 0.0f;
-                    Real w2_ang = 0.0f;
-                    if (m_entityManager->HasComponent<MovementComponent>(idA)) {
-                        w1_ang = m_entityManager->GetComponent<MovementComponent>(idA).AngularVelocity;
-                    }
-                    if (m_entityManager->HasComponent<MovementComponent>(idB)) {
-                        w2_ang = m_entityManager->GetComponent<MovementComponent>(idB).AngularVelocity;
-                    }
+                    Real w1_ang = (moveArray && moveArray->HasData(idA)) ? moveArray->GetData(idA).AngularVelocity : 0.0f;
+                    Real w2_ang = (moveArray && moveArray->HasData(idB)) ? moveArray->GetData(idB).AngularVelocity : 0.0f;
                     Real currentAngVel = w2_ang - w1_ang;
                     Real targetAngVel = joint.MotorSpeed;
                     Real error = targetAngVel - currentAngVel;
 
                     Real impulse = error / sumInvI;
-                    // Clamp to max motor torque
                     Real maxImp = joint.MaxMotorTorque * dt;
-                    impulse = std::max(-maxImp, std::min(impulse, maxImp));
+                    if (maxImp > 0.0f) {
+                        impulse = std::max(-maxImp, std::min(impulse, maxImp));
+                    }
 
-                    if (!rbA.IsStatic) transA.Rotation -= impulse * wLinkA;
-                    if (!rbB.IsStatic) transB.Rotation += impulse * wLinkB;
+                    if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= impulse * invIA * dt;
+                    if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += impulse * invIB * dt;
                 }
             }
+        };
+
+        for (uint32_t c = 0; c < m_numJointColors; ++c) {
+            const uint32_t begin = m_jointColorOffsets[c];
+            const uint32_t end = m_jointColorOffsets[c + 1];
+            const uint32_t count = end - begin;
+            if (count == 0) continue;
+            JobSystem::Get().ParallelFor(count, 64u, [&](uint32_t s, uint32_t e, uint32_t) {
+                for (uint32_t idx = s; idx < e; ++idx) {
+                    solveOneJoint(m_coloredJoints[begin + idx]);
+                }
+            });
+        }
+        const uint32_t jOverBegin = m_jointColorOffsets[MAX_GRAPH_COLORS];
+        const uint32_t jOverEnd = m_jointColorOffsets[MAX_GRAPH_COLORS + 1];
+        for (uint32_t idx = jOverBegin; idx < jOverEnd; ++idx) {
+            solveOneJoint(m_coloredJoints[idx]);
         }
     }
 
@@ -1382,7 +1906,9 @@ namespace Velox {
             EntityID idB = joint.EntityB;
 
             if (!m_entityManager->HasComponent<TransformComponent>(idA) ||
-                !m_entityManager->HasComponent<TransformComponent>(idB)) continue;
+                !m_entityManager->HasComponent<TransformComponent>(idB) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idA) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idB)) continue;
 
             auto& transA = m_entityManager->GetComponent<TransformComponent>(idA);
             auto& transB = m_entityManager->GetComponent<TransformComponent>(idB);
@@ -1390,7 +1916,7 @@ namespace Velox {
             auto& rbA = m_entityManager->GetComponent<RigidBodyComponent>(idA);
             auto& rbB = m_entityManager->GetComponent<RigidBodyComponent>(idB);
 
-            // Positional error (2D vector constraint: pin A anchor equals pin B anchor)
+            // Positional error with full rotational lever terms (rA x n, rB x n)
             Vec2 rA = joint.LocalAnchorA.Rotate(transA.Rotation);
             Vec2 rB = joint.LocalAnchorB.Rotate(transB.Rotation);
 
@@ -1399,14 +1925,26 @@ namespace Velox {
 
             Vec2 C = pA - pB;
             Real dist = C.Magnitude();
+            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
+
             if (dist > 0.0001f) {
+                Vec2 n = C * (1.0f / dist);
                 Real w1 = rbA.InverseMass;
                 Real w2 = rbB.InverseMass;
-                Real sumMass = w1 + w2 + (joint.Compliance / (dt * dt));
-                if (sumMass > 0.0001f) {
-                    Vec2 correction = C * (1.0f / sumMass);
-                    if (!rbA.IsStatic) transA.Position -= correction * w1;
-                    if (!rbB.IsStatic) transB.Position += correction * w2;
+                Real rAxn = rA.x * n.y - rA.y * n.x;
+                Real rBxn = rB.x * n.y - rB.y * n.x;
+                Real denom = w1 + w2 + invIA * rAxn * rAxn + invIB * rBxn * rBxn + (joint.Compliance / (dt * dt));
+                if (denom > 0.0001f) {
+                    Real lambda = -dist / denom;
+                    if (!rbA.IsStatic) {
+                        transA.Position += n * (lambda * w1);
+                        if (!rbA.FixedRotation) transA.Rotation += lambda * invIA * rAxn;
+                    }
+                    if (!rbB.IsStatic) {
+                        transB.Position -= n * (lambda * w2);
+                        if (!rbB.FixedRotation) transB.Rotation -= lambda * invIB * rBxn;
+                    }
                 }
             }
 
@@ -1420,35 +1958,41 @@ namespace Velox {
                 Real C_angle = diffAngle - targetAngle;
 
                 if (std::abs(C_angle) > 0.001f) {
-                    Real w1_rot = rbA.InverseInertia;
-                    Real w2_rot = rbB.InverseInertia;
-                    Real denominator = w1_rot + w2_rot;
+                    Real denominator = invIA + invIB;
                     if (denominator > 0.0001f) {
                         Real lambda = -C_angle / denominator;
-                        if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda * w1_rot;
-                        if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda * w2_rot;
+                        if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda * invIA;
+                        if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda * invIB;
                     }
                 }
             }
 
-            // Angular Motor (XPBD velocity-error motor drive)
+            // Angular Motor (inertia-weighted & clamped by MaxMotorTorque)
             if (joint.EnableMotor) {
-                Real w1_ang = 0.0f, w2_ang = 0.0f;
-                if (m_entityManager->HasComponent<MovementComponent>(idA)) {
-                    w1_ang = m_entityManager->GetComponent<MovementComponent>(idA).AngularVelocity;
-                }
-                if (m_entityManager->HasComponent<MovementComponent>(idB)) {
-                    w2_ang = m_entityManager->GetComponent<MovementComponent>(idB).AngularVelocity;
-                }
-                Real currentSpeed = w2_ang - w1_ang;
-                Real targetSpeed = joint.MotorSpeed;
-                Real speedDelta = targetSpeed - currentSpeed;
+                Real sumInvI = invIA + invIB;
+                if (sumInvI > 0.0001f) {
+                    Real w1_ang = 0.0f, w2_ang = 0.0f;
+                    if (m_entityManager->HasComponent<MovementComponent>(idA)) {
+                        w1_ang = m_entityManager->GetComponent<MovementComponent>(idA).AngularVelocity;
+                    }
+                    if (m_entityManager->HasComponent<MovementComponent>(idB)) {
+                        w2_ang = m_entityManager->GetComponent<MovementComponent>(idB).AngularVelocity;
+                    }
+                    Real currentSpeed = w2_ang - w1_ang;
+                    Real speedDelta = joint.MotorSpeed - currentSpeed;
 
-                if (!rbB.IsStatic && !rbB.FixedRotation) {
-                    transB.Rotation += speedDelta * dt;
-                }
-                if (!rbA.IsStatic && !rbA.FixedRotation) {
-                    transA.Rotation -= speedDelta * dt;
+                    Real impulse = speedDelta / sumInvI;
+                    if (joint.MaxMotorTorque > 0.0f) {
+                        Real maxImp = joint.MaxMotorTorque * dt;
+                        impulse = std::max(-maxImp, std::min(impulse, maxImp));
+                    }
+
+                    if (!rbB.IsStatic && !rbB.FixedRotation) {
+                        transB.Rotation += impulse * invIB * dt;
+                    }
+                    if (!rbA.IsStatic && !rbA.FixedRotation) {
+                        transA.Rotation -= impulse * invIA * dt;
+                    }
                 }
             }
         }
@@ -1465,7 +2009,9 @@ namespace Velox {
             EntityID idB = joint.EntityB;
 
             if (!m_entityManager->HasComponent<TransformComponent>(idA) ||
-                !m_entityManager->HasComponent<TransformComponent>(idB)) continue;
+                !m_entityManager->HasComponent<TransformComponent>(idB) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idA) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idB)) continue;
 
             auto& transA = m_entityManager->GetComponent<TransformComponent>(idA);
             auto& transB = m_entityManager->GetComponent<TransformComponent>(idB);
@@ -1481,30 +2027,33 @@ namespace Velox {
             Vec2 pB = transB.Position + rB;
             Vec2 d = pB - pA;
 
-            // Axis in world space (attached to Body A)
-            Vec2 axisA = joint.LocalAxisA.Rotate(transA.Rotation);
+            // Axis in world space (attached to Body A, normalized)
+            Vec2 axisA = joint.LocalAxisA.Rotate(transA.Rotation).Normalized();
+            if (axisA.MagnitudeSqr() < 1e-6f) continue;
             Vec2 perpA = {-axisA.y, axisA.x}; // Perpendicular constraint axis
 
             Real w1 = rbA.InverseMass;
             Real w2 = rbB.InverseMass;
+            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
 
             // 1. Position constraint along perpendicular axis (C_perp = perpA . d = 0)
             Real C_perp = perpA.Dot(d);
             Real rAxP = rA.x * perpA.y - rA.y * perpA.x;
             Real rBxP = rB.x * perpA.y - rB.y * perpA.x;
-            Real w1_rot = rbA.InverseInertia * rAxP * rAxP;
-            Real w2_rot = rbB.InverseInertia * rBxP * rBxP;
+            Real w1_rot = invIA * rAxP * rAxP;
+            Real w2_rot = invIB * rBxP * rBxP;
 
             Real denom_perp = w1 + w2 + w1_rot + w2_rot + (joint.Compliance / (dt * dt));
             if (denom_perp > 0.0001f) {
                 Real lambda_perp = -C_perp / denom_perp;
                 if (!rbA.IsStatic) {
                     transA.Position -= perpA * (lambda_perp * w1);
-                    if (!rbA.FixedRotation) transA.Rotation -= lambda_perp * rbA.InverseInertia * rAxP;
+                    if (!rbA.FixedRotation) transA.Rotation -= lambda_perp * invIA * rAxP;
                 }
                 if (!rbB.IsStatic) {
                     transB.Position += perpA * (lambda_perp * w2);
-                    if (!rbB.FixedRotation) transB.Rotation += lambda_perp * rbB.InverseInertia * rBxP;
+                    if (!rbB.FixedRotation) transB.Rotation += lambda_perp * invIB * rBxP;
                 }
             }
 
@@ -1517,13 +2066,11 @@ namespace Velox {
 
             // 2. Angle lock constraint
             Real C_angle = transB.Rotation - transA.Rotation;
-            Real w1_rot_ang = rbA.InverseInertia;
-            Real w2_rot_ang = rbB.InverseInertia;
-            Real denom_ang = w1_rot_ang + w2_rot_ang;
+            Real denom_ang = invIA + invIB;
             if (denom_ang > 0.0001f) {
                 Real lambda_ang = -C_angle / denom_ang;
-                if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda_ang * w1_rot_ang;
-                if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda_ang * w2_rot_ang;
+                if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda_ang * invIA;
+                if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda_ang * invIB;
             }
 
             // 3. Translation limits along sliding axis
@@ -1546,33 +2093,29 @@ namespace Velox {
                 }
             }
 
-            // 4. Linear motor along sliding axis (Continuous back-and-forth oscillation)
+            // 4. Linear motor along sliding axis (mass-weighted, MaxMotorForce-clamped, does not mutate joint.MotorSpeed)
             if (joint.EnableMotor) {
-                Real v1 = 0.0f, v2 = 0.0f;
-                if (m_entityManager->HasComponent<MovementComponent>(idA)) {
-                    v1 = m_entityManager->GetComponent<MovementComponent>(idA).Velocity.Dot(axisA);
-                }
-                if (m_entityManager->HasComponent<MovementComponent>(idB)) {
-                    v2 = m_entityManager->GetComponent<MovementComponent>(idB).Velocity.Dot(axisA);
-                }
-                Real currentSpeed = v2 - v1;
-                Real targetSpeed = joint.MotorSpeed;
-
-                // Auto-reverse when reaching track limits
-                if (joint.LimitsEnabled) {
-                    Real translation = d.Dot(axisA);
-                    if (translation >= joint.MaxTranslation - 2.0f && joint.MotorSpeed > 0.0f) {
-                        joint.MotorSpeed = -std::abs(joint.MotorSpeed);
-                        targetSpeed = joint.MotorSpeed;
-                    } else if (translation <= joint.MinTranslation + 2.0f && joint.MotorSpeed < 0.0f) {
-                        joint.MotorSpeed = std::abs(joint.MotorSpeed);
-                        targetSpeed = joint.MotorSpeed;
+                Real sumW = w1 + w2;
+                if (sumW > 0.0001f) {
+                    Real v1 = 0.0f, v2 = 0.0f;
+                    if (m_entityManager->HasComponent<MovementComponent>(idA)) {
+                        v1 = m_entityManager->GetComponent<MovementComponent>(idA).Velocity.Dot(axisA);
                     }
-                }
+                    if (m_entityManager->HasComponent<MovementComponent>(idB)) {
+                        v2 = m_entityManager->GetComponent<MovementComponent>(idB).Velocity.Dot(axisA);
+                    }
+                    Real currentSpeed = v2 - v1;
+                    Real speedDelta = joint.MotorSpeed - currentSpeed;
 
-                Real speedDelta = targetSpeed - currentSpeed;
-                if (!rbB.IsStatic) transB.Position += axisA * (speedDelta * dt);
-                if (!rbA.IsStatic) transA.Position -= axisA * (speedDelta * dt);
+                    Real impulse = speedDelta / sumW;
+                    if (joint.MaxMotorForce > 0.0f) {
+                        Real maxImp = joint.MaxMotorForce * dt;
+                        impulse = std::max(-maxImp, std::min(impulse, maxImp));
+                    }
+
+                    if (!rbB.IsStatic) transB.Position += axisA * (impulse * w2 * dt);
+                    if (!rbA.IsStatic) transA.Position -= axisA * (impulse * w1 * dt);
+                }
             }
         }
     }
@@ -1588,7 +2131,9 @@ namespace Velox {
             EntityID idB = joint.EntityB;
 
             if (!m_entityManager->HasComponent<TransformComponent>(idA) ||
-                !m_entityManager->HasComponent<TransformComponent>(idB)) continue;
+                !m_entityManager->HasComponent<TransformComponent>(idB) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idA) ||
+                !m_entityManager->HasComponent<RigidBodyComponent>(idB)) continue;
 
             auto& transA = m_entityManager->GetComponent<TransformComponent>(idA);
             auto& transB = m_entityManager->GetComponent<TransformComponent>(idB);
@@ -1603,14 +2148,14 @@ namespace Velox {
 
             Real C = thetaA + ratio * thetaB;
 
-            Real w1_rot = rbA.InverseInertia;
-            Real w2_rot = rbB.InverseInertia;
+            Real w1_rot = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real w2_rot = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
 
             Real denominator = w1_rot + ratio * ratio * w2_rot + (joint.Compliance / (dt * dt));
             if (denominator > 0.0001f) {
                 Real lambda = -C / denominator;
-                if (!rbA.IsStatic) transA.Rotation += lambda * w1_rot;
-                if (!rbB.IsStatic) transB.Rotation += lambda * ratio * w2_rot;
+                if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation += lambda * w1_rot;
+                if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda * ratio * w2_rot;
             }
         }
     }
@@ -1683,137 +2228,221 @@ namespace Velox {
     /// impulse resolution acts on the corrected motion rather than the raw prediction.
     void PhysicsSystem::DeriveVelocities(Real dt) {
         const auto& entities = m_entityManager->GetEntitiesWithComponent<RigidBodyComponent>();
-        for (auto id : entities) {
-            if (!m_entityManager->HasComponent<TransformComponent>(id) || 
-                !m_entityManager->HasComponent<MovementComponent>(id)) continue;
-                
-            auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
-            if (rb.IsStatic || rb.IsSleeping) continue;
-            
-            auto& trans = m_entityManager->GetComponent<TransformComponent>(id);
-            auto& move = m_entityManager->GetComponent<MovementComponent>(id);
-            // In XPBD: blend derived velocity from positional correction with integrated velocity
-            // to preserve momentum and prevent positional overlap corrections from creating artificial kinetic energy
-            Vec2 posDeltaVel = (trans.Position - move.PrevPosition) / dt;
-            Real posDeltaAngVel = 0.0f;
-            if (rb.FixedRotation) {
-                trans.Rotation = move.PrevRotation;
-                move.AngularVelocity = 0.0f;
-            } else {
-                Real dTheta = trans.Rotation - move.PrevRotation;
-                while (dTheta > 3.14159265f) dTheta -= 2.0f * 3.14159265f;
-                while (dTheta < -3.14159265f) dTheta += 2.0f * 3.14159265f;
-                posDeltaAngVel = dTheta / dt;
-            }
+        const uint32_t n = static_cast<uint32_t>(entities.size());
+        if (n == 0) return;
 
-            // Strict velocity bound: preserve genuine rebound velocity and gravity acceleration
-            Real prevSpeed = move.PrevVelocity.Magnitude();
-            Real maxAllowedSpeed = std::max(prevSpeed * 1.5f, 50.0f);
-            Real posDeltaSpeed = posDeltaVel.Magnitude();
-            if (posDeltaSpeed > maxAllowedSpeed && prevSpeed > 0.0f) {
-                posDeltaVel = posDeltaVel * (maxAllowedSpeed / posDeltaSpeed);
-            }
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
+        auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
+        if (!rbArray || !transArray || !moveArray) return;
 
-            Vec2 derivedVel = posDeltaVel;
-            Real derivedAngVel = posDeltaAngVel;
+        const Real invDt = 1.0f / dt;
+        const Real maxVel = 2000.0f;
+        const Real maxAngVel = 50.0f;
 
-            // Clamp derived velocities to prevent numerical explosion from massive spawn/teleport corrections
-            const Real maxVel = 2000.0f;
-            const Real maxAngVel = 50.0f;
-            Real velMag = derivedVel.Magnitude();
-            if (velMag > maxVel) {
-                derivedVel = derivedVel * (maxVel / velMag);
-            }
-            derivedAngVel = std::max(-maxAngVel, std::min(derivedAngVel, maxAngVel));
+        JobSystem::Get().ParallelFor(n, 128u, [&](uint32_t start, uint32_t end, uint32_t) {
+#if VELOX_USE_AVX2
+            const __m256 vInvDt = _mm256_set1_ps(invDt);
+            const __m256 vDt = _mm256_set1_ps(dt);
+            const __m256 vOne = _mm256_set1_ps(1.0f);
+            const __m256 vMaxVel = _mm256_set1_ps(maxVel);
+            const __m256 vMaxVelSq = _mm256_set1_ps(maxVel * maxVel);
 
-            // Apply damping directly to derived velocities to ensure energy dissipates
-            Real linearDamping = move.LinearDamping;
-            Real angularDamping = move.AngularDamping;
-            derivedVel = derivedVel * (1.0f / (1.0f + linearDamping * dt));
-            derivedAngVel = derivedAngVel * (1.0f / (1.0f + angularDamping * dt));
+            alignas(32) float px[8], py[8], ppx[8], ppy[8], damp[8], vx[8], vy[8];
+            EntityID batchIds[8];
+            int lane = 0;
 
-            move.Velocity = derivedVel;
-            move.AngularVelocity = derivedAngVel;
-
-            // Check if body qualifies for sleep
-            bool slow = (move.Velocity.MagnitudeSqr() < SLEEP_LINEAR_THRESHOLD * SLEEP_LINEAR_THRESHOLD)
-                      && (std::abs(move.AngularVelocity) < SLEEP_ANGULAR_THRESHOLD);
-            if (rb.AllowSleep && slow) {
-                rb.SleepTimer += dt;
-                if (rb.SleepTimer >= SLEEP_TIME_THRESHOLD) {
-                    rb.IsSleeping = true;
-                    move.Velocity = {0.0f, 0.0f};
-                    move.AngularVelocity = 0.0f;
+            auto flushBatch = [&]() {
+                if (lane == 0) return;
+                if (lane == 8) {
+                    __m256 dvx = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(px), _mm256_load_ps(ppx)), vInvDt);
+                    __m256 dvy = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(py), _mm256_load_ps(ppy)), vInvDt);
+                    __m256 magSq = _mm256_add_ps(_mm256_mul_ps(dvx, dvx), _mm256_mul_ps(dvy, dvy));
+                    __m256 overMask = _mm256_cmp_ps(magSq, vMaxVelSq, _CMP_GT_OQ);
+                    if (_mm256_movemask_ps(overMask) != 0) {
+                        __m256 scale = _mm256_div_ps(vMaxVel, _mm256_sqrt_ps(magSq));
+                        dvx = _mm256_blendv_ps(dvx, _mm256_mul_ps(dvx, scale), overMask);
+                        dvy = _mm256_blendv_ps(dvy, _mm256_mul_ps(dvy, scale), overMask);
+                    }
+                    __m256 dampFactor = _mm256_div_ps(vOne, _mm256_add_ps(vOne, _mm256_mul_ps(_mm256_load_ps(damp), vDt)));
+                    _mm256_store_ps(vx, _mm256_mul_ps(dvx, dampFactor));
+                    _mm256_store_ps(vy, _mm256_mul_ps(dvy, dampFactor));
+                } else {
+                    for (int k = 0; k < lane; ++k) {
+                        float dvx = (px[k] - ppx[k]) * invDt;
+                        float dvy = (py[k] - ppy[k]) * invDt;
+                        float magSq = dvx * dvx + dvy * dvy;
+                        if (magSq > maxVel * maxVel) {
+                            float s = maxVel / std::sqrt(magSq);
+                            dvx *= s; dvy *= s;
+                        }
+                        float df = 1.0f / (1.0f + damp[k] * dt);
+                        vx[k] = dvx * df;
+                        vy[k] = dvy * df;
+                    }
                 }
-            } else {
-                rb.SleepTimer = 0.0f;
+                for (int k = 0; k < lane; ++k) {
+                    auto& mv = moveArray->GetData(batchIds[k]);
+                    mv.Velocity.x = vx[k];
+                    mv.Velocity.y = vy[k];
+                }
+                lane = 0;
+            };
+
+            for (uint32_t i = start; i < end; ++i) {
+                EntityID id = entities[i];
+                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
+
+                auto& rb = rbArray->GetData(id);
+                if (rb.IsStatic || rb.IsSleeping) continue;
+
+                auto& trans = transArray->GetData(id);
+                auto& move = moveArray->GetData(id);
+
+                if (rb.FixedRotation) {
+                    trans.Rotation = move.PrevRotation;
+                    move.AngularVelocity = 0.0f;
+                } else {
+                    Real dTheta = trans.Rotation - move.PrevRotation;
+                    while (dTheta > 3.14159265f) dTheta -= 2.0f * 3.14159265f;
+                    while (dTheta < -3.14159265f) dTheta += 2.0f * 3.14159265f;
+                    Real derivedAngVel = std::max(-maxAngVel, std::min(dTheta * invDt, maxAngVel));
+                    move.AngularVelocity = derivedAngVel * (1.0f / (1.0f + move.AngularDamping * dt));
+                }
+
+                batchIds[lane] = id;
+                px[lane] = trans.Position.x;
+                py[lane] = trans.Position.y;
+                ppx[lane] = move.PrevPosition.x;
+                ppy[lane] = move.PrevPosition.y;
+                damp[lane] = move.LinearDamping;
+
+                if (++lane == 8) flushBatch();
             }
-        }
+            flushBatch();
+#else
+            for (uint32_t i = start; i < end; ++i) {
+                EntityID id = entities[i];
+                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
+                
+                auto& rb = rbArray->GetData(id);
+                if (rb.IsStatic || rb.IsSleeping) continue;
+                
+                auto& trans = transArray->GetData(id);
+                auto& move = moveArray->GetData(id);
+                Vec2 derivedVel = (trans.Position - move.PrevPosition) * invDt;
+                Real derivedAngVel = 0.0f;
+                if (rb.FixedRotation) {
+                    trans.Rotation = move.PrevRotation;
+                    move.AngularVelocity = 0.0f;
+                } else {
+                    Real dTheta = trans.Rotation - move.PrevRotation;
+                    while (dTheta > 3.14159265f) dTheta -= 2.0f * 3.14159265f;
+                    while (dTheta < -3.14159265f) dTheta += 2.0f * 3.14159265f;
+                    derivedAngVel = dTheta * invDt;
+                }
+
+                Real velMagSqr = derivedVel.MagnitudeSqr();
+                if (velMagSqr > maxVel * maxVel) {
+                    derivedVel = derivedVel * (maxVel / std::sqrt(velMagSqr));
+                }
+                derivedAngVel = std::max(-maxAngVel, std::min(derivedAngVel, maxAngVel));
+
+                derivedVel = derivedVel * (1.0f / (1.0f + move.LinearDamping * dt));
+                derivedAngVel = derivedAngVel * (1.0f / (1.0f + move.AngularDamping * dt));
+
+                move.Velocity = derivedVel;
+                move.AngularVelocity = derivedAngVel;
+            }
+#endif
+        });
     }
 
     /// Impulse-based velocity resolution: applies restitution along each contact
     /// normal (gated on the pre-step approach velocity) and Coulomb friction along
-    /// the tangent, per contact point in m_contacts.
+    /// the tangent, per contact point in m_contacts (parallelized by conflict-free color).
     void PhysicsSystem::ResolveVelocities(Real dt) {
-        (void)dt;
-        for (const auto& contact : m_contacts) {
+        if (m_contacts.IsEmpty()) return;
+
+        auto* colArray = m_entityManager->GetComponentArrayFast<ColliderComponent>();
+        auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
+        auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
+        auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
+        auto* matArray = m_entityManager->GetComponentArrayFast<PhysicalMaterialComponent>();
+        if (!rbArray || !transArray) return;
+
+        auto resolveOneContact = [&](size_t ci) {
+            const auto& contact = m_contacts[ci];
             EntityID idA = contact.idA;
             EntityID idB = contact.idB;
 
-            if (m_entityManager->HasComponent<ColliderComponent>(idA) && m_entityManager->GetComponent<ColliderComponent>(idA).IsSensor) continue;
-            if (m_entityManager->HasComponent<ColliderComponent>(idB) && m_entityManager->GetComponent<ColliderComponent>(idB).IsSensor) continue;
+            if (colArray) {
+                if (colArray->HasData(idA) && colArray->GetData(idA).IsSensor) return;
+                if (colArray->HasData(idB) && colArray->GetData(idB).IsSensor) return;
+            }
 
-            auto& rbA = m_entityManager->GetComponent<RigidBodyComponent>(idA);
-            auto& transA = m_entityManager->GetComponent<TransformComponent>(idA);
+            auto& rbA = rbArray->GetData(idA);
+            auto& transA = transArray->GetData(idA);
+            auto& rbB = rbArray->GetData(idB);
+            auto& transB = transArray->GetData(idB);
 
-            auto& rbB = m_entityManager->GetComponent<RigidBodyComponent>(idB);
-            auto& transB = m_entityManager->GetComponent<TransformComponent>(idB);
+            bool hasMoveA = moveArray && moveArray->HasData(idA);
+            bool hasMoveB = moveArray && moveArray->HasData(idB);
+            if (!hasMoveA && !hasMoveB) return;
 
-            MovementComponent dummyA{}, dummyB{};
-            MovementComponent& moveA = m_entityManager->HasComponent<MovementComponent>(idA) ? m_entityManager->GetComponent<MovementComponent>(idA) : dummyA;
-            MovementComponent& moveB = m_entityManager->HasComponent<MovementComponent>(idB) ? m_entityManager->GetComponent<MovementComponent>(idB) : dummyB;
+            MovementComponent* moveA = hasMoveA ? &moveArray->GetData(idA) : nullptr;
+            MovementComponent* moveB = hasMoveB ? &moveArray->GetData(idB) : nullptr;
 
             Real w1 = rbA.InverseMass;
             Real w2 = rbB.InverseMass;
+            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
 
             Real e = 0.5f; // Default restitution
             Real staticFriction = 0.5f;
             Real dynamicFriction = 0.3f;
 
-            if (m_entityManager->HasComponent<PhysicalMaterialComponent>(idA) &&
-                m_entityManager->HasComponent<PhysicalMaterialComponent>(idB)) {
-                auto& matA = m_entityManager->GetComponent<PhysicalMaterialComponent>(idA);
-                auto& matB = m_entityManager->GetComponent<PhysicalMaterialComponent>(idB);
+            if (matArray && matArray->HasData(idA) && matArray->HasData(idB)) {
+                auto& matA = matArray->GetData(idA);
+                auto& matB = matArray->GetData(idB);
                 e = std::min(matA.Restitution, matB.Restitution);
                 staticFriction = std::sqrt(matA.StaticFriction * matB.StaticFriction);
                 dynamicFriction = std::sqrt(matA.DynamicFriction * matB.DynamicFriction);
             }
 
             Real numPts = (Real)contact.contactCount;
-            if (numPts == 0) continue;
+            if (numPts == 0) return;
+
+            // Exact XPBD normal impulse derived from positional Lagrange multiplier: J_n = lambda / dt
+            Real xpbdNormalImpulse = (dt > 1e-6f) ? (std::abs(contact.normalLambda) / (dt * numPts)) : 0.0f;
 
             for (uint8_t pi = 0; pi < contact.contactCount; ++pi) {
                 const auto& pt = contact.contactPoints[pi];
                 Vec2 rA = pt - transA.Position;
                 Vec2 rB = pt - transB.Position;
 
-                // Current velocity for computing the actual impulse
-                Vec2 vA = moveA.Velocity + Vec2(-moveA.AngularVelocity * rA.y, moveA.AngularVelocity * rA.x);
-                Vec2 vB = moveB.Velocity + Vec2(-moveB.AngularVelocity * rB.y, moveB.AngularVelocity * rB.x);
-                Vec2 relVel = vA - vB;
+                Vec2 linVelA = moveA ? moveA->Velocity : Vec2::Zero();
+                Real angVelA = moveA ? moveA->AngularVelocity : 0.0f;
+                Vec2 linVelB = moveB ? moveB->Velocity : Vec2::Zero();
+                Real angVelB = moveB ? moveB->AngularVelocity : 0.0f;
+
+                Vec2 prevLinA = moveA ? moveA->PrevVelocity : Vec2::Zero();
+                Real prevAngA = moveA ? moveA->PrevAngularVelocity : 0.0f;
+                Vec2 prevLinB = moveB ? moveB->PrevVelocity : Vec2::Zero();
+                Real prevAngB = moveB ? moveB->PrevAngularVelocity : 0.0f;
 
                 Real rAxn = rA.x * contact.normal.y - rA.y * contact.normal.x;
                 Real rBxn = rB.x * contact.normal.y - rB.y * contact.normal.x;
-                Real denomNormal = w1 + w2 + rbA.InverseInertia * rAxn * rAxn + rbB.InverseInertia * rBxn * rBxn;
+                Real denomNormal = w1 + w2 + invIA * rAxn * rAxn + invIB * rBxn * rBxn;
 
                 // Pre-step incoming approach velocity (before positional XPBD correction)
-                Vec2 vA_in = moveA.PrevVelocity + Vec2(-moveA.PrevAngularVelocity * rA.y, moveA.PrevAngularVelocity * rA.x);
-                Vec2 vB_in = moveB.PrevVelocity + Vec2(-moveB.PrevAngularVelocity * rB.y, moveB.PrevAngularVelocity * rB.x);
+                Vec2 vA_in = prevLinA + Vec2(-prevAngA * rA.y, prevAngA * rA.x);
+                Vec2 vB_in = prevLinB + Vec2(-prevAngB * rB.y, prevAngB * rB.x);
                 Real vn_in = (vA_in - vB_in).Dot(contact.normal);
 
                 // Current derived separating velocity
-                Vec2 vA_cur = moveA.Velocity + Vec2(-moveA.AngularVelocity * rA.y, moveA.AngularVelocity * rA.x);
-                Vec2 vB_cur = moveB.Velocity + Vec2(-moveB.AngularVelocity * rB.y, moveB.AngularVelocity * rB.x);
+                Vec2 vA_cur = linVelA + Vec2(-angVelA * rA.y, angVelA * rA.x);
+                Vec2 vB_cur = linVelB + Vec2(-angVelB * rB.y, angVelB * rB.x);
                 Real vn_cur = (vA_cur - vB_cur).Dot(contact.normal);
 
                 // Resting contact threshold: only zero out restitution for low-speed impacts when e < 0.95
@@ -1827,20 +2456,25 @@ namespace Velox {
                     if (deltaVn > 0.0f && denomNormal > 0.0001f) {
                         jn = deltaVn / (denomNormal * numPts);
                         Vec2 normalImpulse = contact.normal * jn;
-                        if (!rbA.IsStatic) {
-                            moveA.Velocity += normalImpulse * w1;
-                            if (!rbA.FixedRotation) moveA.AngularVelocity += rbA.InverseInertia * (rA.x * normalImpulse.y - rA.y * normalImpulse.x);
+                        if (!rbA.IsStatic && moveA) {
+                            moveA->Velocity += normalImpulse * w1;
+                            if (!rbA.FixedRotation) moveA->AngularVelocity += invIA * (rA.x * normalImpulse.y - rA.y * normalImpulse.x);
                         }
-                        if (!rbB.IsStatic) {
-                            moveB.Velocity -= normalImpulse * w2;
-                            if (!rbB.FixedRotation) moveB.AngularVelocity -= rbB.InverseInertia * (rB.x * normalImpulse.y - rB.y * normalImpulse.x);
+                        if (!rbB.IsStatic && moveB) {
+                            moveB->Velocity -= normalImpulse * w2;
+                            if (!rbB.FixedRotation) moveB->AngularVelocity -= invIB * (rB.x * normalImpulse.y - rB.y * normalImpulse.x);
                         }
                     }
                 }
 
-                vA = moveA.Velocity + Vec2(-moveA.AngularVelocity * rA.y, moveA.AngularVelocity * rA.x);
-                vB = moveB.Velocity + Vec2(-moveB.AngularVelocity * rB.y, moveB.AngularVelocity * rB.x);
-                relVel = vA - vB;
+                linVelA = moveA ? moveA->Velocity : Vec2::Zero();
+                angVelA = moveA ? moveA->AngularVelocity : 0.0f;
+                linVelB = moveB ? moveB->Velocity : Vec2::Zero();
+                angVelB = moveB ? moveB->AngularVelocity : 0.0f;
+
+                Vec2 vA = linVelA + Vec2(-angVelA * rA.y, angVelA * rA.x);
+                Vec2 vB = linVelB + Vec2(-angVelB * rB.y, angVelB * rB.x);
+                Vec2 relVel = vA - vB;
 
                 Vec2 tangent = relVel - contact.normal * relVel.Dot(contact.normal);
                 Real tangentLen = tangent.Magnitude();
@@ -1850,52 +2484,86 @@ namespace Velox {
 
                     Real rAxt = rA.x * tangent.y - rA.y * tangent.x;
                     Real rBxt = rB.x * tangent.y - rB.y * tangent.x;
-                    Real denomTangent = w1 + w2 + rbA.InverseInertia * rAxt * rAxt + rbB.InverseInertia * rBxt * rBxt;
+                    Real denomTangent = w1 + w2 + invIA * rAxt * rAxt + invIB * rBxt * rBxt;
 
                     if (denomTangent > 0.0001f) {
                         Real jt = -vt / (denomTangent * numPts);
-
-                        Real frictionCoefficient = staticFriction;
-                        // Approximate normal force for resting contact: distribute gravity load across all contact points in manifold
-                        Real gravityMag = m_gravity.Magnitude();
-                        Real normalForce = (jn > 0.0001f) ? jn : ((rbA.Mass * gravityMag * dt) / numPts);
-                        Real maxFriction = frictionCoefficient * normalForce;
+                        Real normalImpulseMag = std::max(jn, xpbdNormalImpulse);
+                        Real maxFriction = staticFriction * normalImpulseMag;
                         if (std::abs(jt) > maxFriction) {
-                            jt = (jt > 0.0f ? 1.0f : -1.0f) * dynamicFriction * normalForce;
+                            jt = (jt > 0.0f ? 1.0f : -1.0f) * dynamicFriction * normalImpulseMag;
                         }
 
                         Vec2 frictionImpulse = tangent * jt;
-                        if (!rbA.IsStatic) {
-                            moveA.Velocity += frictionImpulse * w1;
-                            // On flat horizontal stacked contacts under vertical normal, cancel artificial rotational couple if near resting
-                            Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveA.Velocity.y) < 5.0f) ? 0.0f : 1.0f;
-                            moveA.AngularVelocity += rbA.InverseInertia * (rA.x * frictionImpulse.y - rA.y * frictionImpulse.x) * angularFrictionArm;
+                        if (!rbA.IsStatic && moveA) {
+                            moveA->Velocity += frictionImpulse * w1;
+                            if (!rbA.FixedRotation) {
+                                Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveA->Velocity.y) < 5.0f) ? 0.0f : 1.0f;
+                                moveA->AngularVelocity += invIA * (rA.x * frictionImpulse.y - rA.y * frictionImpulse.x) * angularFrictionArm;
+                            }
                         }
-                        if (!rbB.IsStatic) {
-                            moveB.Velocity -= frictionImpulse * w2;
-                            Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveB.Velocity.y) < 5.0f) ? 0.0f : 1.0f;
-                            moveB.AngularVelocity -= rbB.InverseInertia * (rB.x * frictionImpulse.y - rB.y * frictionImpulse.x) * angularFrictionArm;
+                        if (!rbB.IsStatic && moveB) {
+                            moveB->Velocity -= frictionImpulse * w2;
+                            if (!rbB.FixedRotation) {
+                                Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveB->Velocity.y) < 5.0f) ? 0.0f : 1.0f;
+                                moveB->AngularVelocity -= invIB * (rB.x * frictionImpulse.y - rB.y * frictionImpulse.x) * angularFrictionArm;
+                            }
                         }
                     }
                 }
             }
+        };
+
+        // 1. Pre-colored soft-body contacts (if any) run serially
+        const uint32_t preEnd = (m_numActiveColors > 0) ? m_contactColorOffsets[0] : m_contactColorOffsets[0];
+        for (uint32_t ci = 0; ci < preEnd; ++ci) {
+            resolveOneContact(ci);
+        }
+
+        // 2. Conflict-free graph-colored contacts run in parallel via Velox::JobSystem
+        for (uint32_t c = 0; c < m_numActiveColors; ++c) {
+            const uint32_t begin = m_contactColorOffsets[c];
+            const uint32_t end = m_contactColorOffsets[c + 1];
+            const uint32_t count = end - begin;
+            if (count == 0) continue;
+            JobSystem::Get().ParallelFor(count, 64u, [&](uint32_t s, uint32_t e, uint32_t) {
+                for (uint32_t idx = s; idx < e; ++idx) {
+                    resolveOneContact(begin + idx);
+                }
+            });
+        }
+
+        // 3. Overflow serial bucket
+        const uint32_t overBegin = m_contactColorOffsets[m_numActiveColors];
+        const uint32_t overEnd = static_cast<uint32_t>(m_contacts.Size());
+        for (uint32_t ci = overBegin; ci < overEnd; ++ci) {
+            resolveOneContact(ci);
         }
     }
 
-    /// Transforms a Box, Polygon, or Chain collider's local-space vertices into world space
-    /// using the owning entity's current position and rotation. No-op for other collider types.
-    static void GetPolygonWorldVertices(const TransformComponent& trans, const ColliderComponent& col, std::vector<Vec2>& outVertices) {
-        outVertices.clear();
+    /// Transforms a Box or Polygon collider's local-space vertices into world space
+    /// (honoring CenterOffset), or copies world-space Chain vertices directly. Zero heap allocation.
+    static void GetPolygonWorldVertices(const TransformComponent& trans, const ColliderComponent& col, FixedArray<Vec2, 64>& outVertices) {
+        outVertices.Clear();
+        if (col.Type == ColliderType::Chain) {
+            for (const auto& worldPt : col.Vertices) {
+                if (outVertices.IsFull()) break;
+                outVertices.PushBack(worldPt);
+            }
+            return;
+        }
+
+        Vec2 center = trans.Position + col.CenterOffset;
         Real rot = trans.Rotation;
         Real cosRot = std::cos(rot);
         Real sinRot = std::sin(rot);
         
-        if (col.Type == ColliderType::Polygon || col.Type == ColliderType::Chain) {
+        if (col.Type == ColliderType::Polygon) {
             for (const auto& localPt : col.Vertices) {
-                // Apply rotation and translation
+                if (outVertices.IsFull()) break;
                 Real rx = localPt.x * cosRot - localPt.y * sinRot;
                 Real ry = localPt.x * sinRot + localPt.y * cosRot;
-                outVertices.push_back({trans.Position.x + rx, trans.Position.y + ry});
+                outVertices.PushBack({center.x + rx, center.y + ry});
             }
         } else if (col.Type == ColliderType::Box) {
             Vec2 half = col.Data.BoxHalfExtents;
@@ -1905,7 +2573,7 @@ namespace Velox {
             for (const auto& localPt : localCorners) {
                 Real rx = localPt.x * cosRot - localPt.y * sinRot;
                 Real ry = localPt.x * sinRot + localPt.y * cosRot;
-                outVertices.push_back({trans.Position.x + rx, trans.Position.y + ry});
+                outVertices.PushBack({center.x + rx, center.y + ry});
             }
         }
     }
@@ -1965,24 +2633,52 @@ namespace Velox {
         return false;
     }
 
-    /// Casts a ray against every collider (Circle, Box, Polygon, Chain) and returns
-    /// the closest hit within maxDistance, if any. See PhysicsSystem.h for parameter details.
+    /// Casts a ray against colliders (Circle, Box, Polygon, Chain) accelerated by
+    /// Compact CSR FlatSpatialHash 2D Amanatides-Woo DDA grid traversal (no brute-force O(N) scan).
     bool PhysicsSystem::Raycast(const Vec2& start, const Vec2& direction, Real maxDistance, Vec2& hitPoint, Vec2& hitNormal, Real& fraction, EntityID& hitEntity) {
+        if (maxDistance <= 0.0f || !std::isfinite(maxDistance)) return false;
+        Real dirLen = direction.Magnitude();
+        if (dirLen < 1e-6f) return false;
+        Vec2 rayDir = direction * (1.0f / dirLen);
+
+        auto* colArray = m_entityManager->GetComponentArrayFast<ColliderComponent>();
+        auto* transArray = m_entityManager->GetComponentArrayFast<TransformComponent>();
+        if (!colArray || !transArray || colArray->GetDenseEntities().empty()) return false;
+
+        // Ensure spatial hash is populated if Raycast is called before Step() or after entity additions
+        if (!m_spatialHash.IsBuilt() || m_broadphaseAABBs.Size() != colArray->GetDenseEntities().size()) {
+            PopulateSpatialHash();
+        }
+
+        const size_t maxId = m_entityManager->GetMaxEntityID();
+        if (m_queryStamps.Size() < maxId) {
+            m_queryStamps.Resize(maxId + 256);
+        }
+        uint32_t token = ++m_queryToken;
+        if (token == 0) {
+            std::memset(m_queryStamps.Data(), 0, m_queryStamps.Size() * sizeof(uint32_t));
+            token = ++m_queryToken;
+        }
+
         Real minT = maxDistance;
         bool hitFound = false;
-        EntityID bestEntity = 0;
+        EntityID bestEntity = INVALID_ENTITY;
         Vec2 bestNormal = {0.0f, 0.0f};
+        FixedArray<Vec2, 64> worldVerts;
 
-        auto colliderEntities = m_entityManager->GetEntitiesWithComponent<ColliderComponent>();
-        for (auto id : colliderEntities) {
-            if (!m_entityManager->HasComponent<TransformComponent>(id)) continue;
-            const auto& col = m_entityManager->GetComponent<ColliderComponent>(id);
-            const auto& trans = m_entityManager->GetComponent<TransformComponent>(id);
+        m_spatialHash.Raycast(start, rayDir, maxDistance, [&](uint32_t userData, Real currentMax) -> Real {
+            EntityID id = userData;
+            if (id >= m_queryStamps.Size() || m_queryStamps[id] == token) return currentMax;
+            m_queryStamps[id] = token;
+
+            if (!colArray->HasData(id) || !transArray->HasData(id)) return currentMax;
+            const auto& col = colArray->GetData(id);
+            const auto& trans = transArray->GetData(id);
 
             if (col.Type == ColliderType::Circle) {
                 Real t = 0.0f;
                 Vec2 norm;
-                if (RayCircleIntersect(start, direction, trans.Position + col.CenterOffset, col.Data.Radius, t, norm)) {
+                if (RayCircleIntersect(start, rayDir, trans.Position + col.CenterOffset, col.Data.Radius, t, norm)) {
                     if (t < minT) {
                         minT = t;
                         bestEntity = id;
@@ -1991,49 +2687,47 @@ namespace Velox {
                     }
                 }
             } else if (col.Type == ColliderType::Box || col.Type == ColliderType::Polygon) {
-                std::vector<Vec2> worldVerts;
                 GetPolygonWorldVertices(trans, col, worldVerts);
-                if (worldVerts.size() < 3) continue;
-
-                for (size_t i = 0; i < worldVerts.size(); ++i) {
-                    Vec2 p1 = worldVerts[i];
-                    Vec2 p2 = worldVerts[(i + 1) % worldVerts.size()];
-                    Real t = 0.0f;
-                    Vec2 norm;
-                    if (RaySegmentIntersect(start, direction, p1, p2, t, norm)) {
-                        if (t < minT) {
-                            minT = t;
-                            bestEntity = id;
-                            bestNormal = norm;
-                            hitFound = true;
+                if (worldVerts.Size() >= 3) {
+                    for (size_t i = 0; i < worldVerts.Size(); ++i) {
+                        Vec2 p1 = worldVerts[i];
+                        Vec2 p2 = worldVerts[(i + 1) % worldVerts.Size()];
+                        Real t = 0.0f;
+                        Vec2 norm;
+                        if (RaySegmentIntersect(start, rayDir, p1, p2, t, norm)) {
+                            if (t < minT) {
+                                minT = t;
+                                bestEntity = id;
+                                bestNormal = norm;
+                                hitFound = true;
+                            }
                         }
                     }
                 }
             } else if (col.Type == ColliderType::Chain) {
-                std::vector<Vec2> worldVerts;
-                GetPolygonWorldVertices(trans, col, worldVerts);
-                if (worldVerts.size() < 2) continue;
-
-                for (size_t i = 0; i < worldVerts.size() - 1; ++i) {
-                    Vec2 p1 = worldVerts[i];
-                    Vec2 p2 = worldVerts[i + 1];
-                    Real t = 0.0f;
-                    Vec2 norm;
-                    if (RaySegmentIntersect(start, direction, p1, p2, t, norm)) {
-                        if (t < minT) {
-                            minT = t;
-                            bestEntity = id;
-                            bestNormal = norm;
-                            hitFound = true;
+                if (col.Vertices.size() >= 2) {
+                    for (size_t i = 0; i + 1 < col.Vertices.size(); ++i) {
+                        Vec2 p1 = col.Vertices[i];
+                        Vec2 p2 = col.Vertices[i + 1];
+                        Real t = 0.0f;
+                        Vec2 norm;
+                        if (RaySegmentIntersect(start, rayDir, p1, p2, t, norm)) {
+                            if (t < minT) {
+                                minT = t;
+                                bestEntity = id;
+                                bestNormal = norm;
+                                hitFound = true;
+                            }
                         }
                     }
                 }
             }
-        }
+            return minT;
+        });
 
         if (hitFound) {
             fraction = minT / maxDistance;
-            hitPoint = start + direction * minT;
+            hitPoint = start + rayDir * minT;
             hitNormal = bestNormal;
             hitEntity = bestEntity;
             return true;
@@ -2090,11 +2784,13 @@ namespace Velox {
         if (!rbArray || !colArray || !transArray) return;
 
         const auto& colliderEntities = colArray->GetDenseEntities();
+        FixedArray<Vec2, 64> polyVerts;
 
         for (EntityID nodeId : softBody.Nodes) {
             if (!transArray->HasData(nodeId) || !colArray->HasData(nodeId)) continue;
             auto& nodeTrans = transArray->GetData(nodeId);
             auto& nodeCol = colArray->GetData(nodeId);
+            if (nodeCol.IsSensor) continue;
             Real nodeR = nodeCol.Data.Radius;
 
             for (EntityID obsId : colliderEntities) {
@@ -2102,28 +2798,29 @@ namespace Velox {
                 if (!transArray->HasData(obsId)) continue;
 
                 const auto& obsCol = colArray->GetData(obsId);
+                if (obsCol.IsSensor) continue;
                 const auto& obsTrans = transArray->GetData(obsId);
+                Vec2 nodePos = nodeTrans.Position + nodeCol.CenterOffset;
 
                 if (obsCol.Type == ColliderType::Box) {
                     Vec2 boxHalf = obsCol.Data.BoxHalfExtents;
-                    Vec2 relPos = (nodeTrans.Position + nodeCol.CenterOffset) - (obsTrans.Position + obsCol.CenterOffset);
+                    Vec2 boxCenter = obsTrans.Position + obsCol.CenterOffset;
+                    Vec2 relPos = nodePos - boxCenter;
                     Vec2 localPos = relPos.Rotate(-obsTrans.Rotation);
 
                     Vec2 clampedLocal = localPos;
                     clampedLocal.x = std::max(-boxHalf.x, std::min(clampedLocal.x, boxHalf.x));
                     clampedLocal.y = std::max(-boxHalf.y, std::min(clampedLocal.y, boxHalf.y));
 
-                    Vec2 closestWorld = (obsTrans.Position + obsCol.CenterOffset) + clampedLocal.Rotate(obsTrans.Rotation);
-                    Vec2 n = (nodeTrans.Position + nodeCol.CenterOffset) - closestWorld;
+                    Vec2 closestWorld = boxCenter + clampedLocal.Rotate(obsTrans.Rotation);
+                    Vec2 n = nodePos - closestWorld;
                     Real distSqr = n.MagnitudeSqr();
 
                     if (distSqr < nodeR * nodeR && distSqr > 1e-8f) {
                         Real dist = std::sqrt(distSqr);
                         n = n * (1.0f / dist);
-                        Real pen = nodeR - dist;
-                        nodeTrans.Position += n * pen;
+                        nodeTrans.Position += n * (nodeR - dist);
                     } else if (distSqr <= 1e-8f) {
-                        // Deeply embedded inside static box - project out along closest axis
                         Real dx = boxHalf.x - std::abs(localPos.x);
                         Real dy = boxHalf.y - std::abs(localPos.y);
                         Vec2 outLocal = localPos;
@@ -2132,7 +2829,61 @@ namespace Velox {
                         } else {
                             outLocal.y = (localPos.y >= 0.0f) ? (boxHalf.y + nodeR + 0.1f) : (-boxHalf.y - nodeR - 0.1f);
                         }
-                        nodeTrans.Position = (obsTrans.Position + obsCol.CenterOffset) + outLocal.Rotate(obsTrans.Rotation);
+                        nodeTrans.Position = (boxCenter + outLocal.Rotate(obsTrans.Rotation)) - nodeCol.CenterOffset;
+                    }
+                } else if (obsCol.Type == ColliderType::Circle) {
+                    Vec2 obsCenter = obsTrans.Position + obsCol.CenterOffset;
+                    Vec2 diff = nodePos - obsCenter;
+                    Real rSum = nodeR + obsCol.Data.Radius;
+                    Real distSqr = diff.MagnitudeSqr();
+                    if (distSqr < rSum * rSum && distSqr > 1e-8f) {
+                        Real dist = std::sqrt(distSqr);
+                        nodeTrans.Position += (diff * (1.0f / dist)) * (rSum - dist);
+                    }
+                } else if (obsCol.Type == ColliderType::Chain) {
+                    for (size_t si = 0; si + 1 < obsCol.Vertices.size(); ++si) {
+                        Vec2 segA = obsCol.Vertices[si];
+                        Vec2 segB = obsCol.Vertices[si + 1];
+                        Vec2 edge = segB - segA;
+                        Real len = edge.Magnitude();
+                        if (len < 1e-4f) continue;
+                        Vec2 dir = edge * (1.0f / len);
+                        Real t = std::max(0.0f, std::min(len, (nodePos - segA).Dot(dir)));
+                        Vec2 closest = segA + dir * t;
+                        Vec2 diff = nodePos - closest;
+                        Real distSqr = diff.MagnitudeSqr();
+                        if (distSqr < nodeR * nodeR && distSqr > 1e-8f) {
+                            Real dist = std::sqrt(distSqr);
+                            nodeTrans.Position += (diff * (1.0f / dist)) * (nodeR - dist);
+                            nodePos = nodeTrans.Position + nodeCol.CenterOffset;
+                        }
+                    }
+                } else if (obsCol.Type == ColliderType::Polygon) {
+                    GetPolygonWorldVertices(obsTrans, obsCol, polyVerts);
+                    if (polyVerts.Size() < 3) continue;
+                    Real minOverlap = 1e30f;
+                    Vec2 bestAxis = {0.0f, -1.0f};
+                    bool separated = false;
+                    for (size_t pi = 0; pi < polyVerts.Size(); ++pi) {
+                        Vec2 edge = polyVerts[(pi + 1) % polyVerts.Size()] - polyVerts[pi];
+                        Real len = edge.Magnitude();
+                        if (len < 1e-6f) continue;
+                        Vec2 axis(-edge.y / len, edge.x / len);
+                        Real cProj = axis.Dot(nodePos);
+                        Real minP = axis.Dot(polyVerts[0]), maxP = minP;
+                        for (size_t k = 1; k < polyVerts.Size(); ++k) {
+                            Real p = axis.Dot(polyVerts[k]);
+                            if (p < minP) minP = p;
+                            if (p > maxP) maxP = p;
+                        }
+                        Real overlap = std::min(cProj + nodeR, maxP) - std::max(cProj - nodeR, minP);
+                        if (overlap <= 0.0f) { separated = true; break; }
+                        if (overlap < minOverlap) { minOverlap = overlap; bestAxis = axis; }
+                    }
+                    if (!separated) {
+                        Vec2 obsCenter = obsTrans.Position + obsCol.CenterOffset;
+                        if (bestAxis.Dot(nodePos - obsCenter) < 0.0f) bestAxis = bestAxis * -1.0f;
+                        nodeTrans.Position += bestAxis * minOverlap;
                     }
                 }
             }
@@ -2161,9 +2912,14 @@ namespace Velox {
                 EntityID id1 = sb.Nodes[i];
                 EntityID id2 = sb.Nodes[next];
                 if (!transArray->HasData(id1) || !transArray->HasData(id2)) continue;
+                if (!colArray->HasData(id1) || !rbArray->HasData(id1) || !rbArray->HasData(id2)) continue;
 
                 auto& t1 = transArray->GetData(id1);
                 auto& t2 = transArray->GetData(id2);
+                const auto& rb1 = rbArray->GetData(id1);
+                const auto& rb2 = rbArray->GetData(id2);
+                int sbGroupId = colArray->GetData(id1).GroupId;
+
                 Vec2 p1 = t1.Position;
                 Vec2 p2 = t2.Position;
                 Vec2 edge = p2 - p1;
@@ -2171,40 +2927,50 @@ namespace Velox {
                 if (edgeLenSqr < 1e-6f) continue;
                 Real edgeLen = std::sqrt(edgeLenSqr);
                 Vec2 edgeDir = edge * (1.0f / edgeLen);
-                Vec2 edgeNormal = Vec2(-edgeDir.y, edgeDir.x); // CCW perpendicular normal
 
                 for (EntityID rigidId : colliderEntities) {
-                    if (!rbArray->HasData(rigidId)) continue;
+                    if (!rbArray->HasData(rigidId) || !transArray->HasData(rigidId)) continue;
                     auto& rb = rbArray->GetData(rigidId);
                     if (rb.IsStatic) continue;
 
                     auto& col = colArray->GetData(rigidId);
-                    if (col.GroupId != -1 && col.GroupId == colArray->GetData(id1).GroupId) continue;
+                    if (col.IsSensor) continue;
+                    if (col.GroupId != -1 && col.GroupId == sbGroupId) continue;
 
                     auto& trans = transArray->GetData(rigidId);
                     Vec2 center = trans.Position + col.CenterOffset;
-                    Real r = (col.Type == ColliderType::Circle) ? col.Data.Radius : std::max(col.Data.BoxHalfExtents.x, col.Data.BoxHalfExtents.y);
 
-                    // Project center onto edge line
+                    // Project center onto edge segment
                     Vec2 toCenter = center - p1;
-                    Real t = std::max(0.0f, std::min(edgeLen, toCenter.Dot(edgeDir)));
-                    Vec2 closestPoint = p1 + edgeDir * t;
+                    Real projT = std::max(0.0f, std::min(edgeLen, toCenter.Dot(edgeDir)));
+                    Vec2 closestPoint = p1 + edgeDir * projT;
                     Vec2 diff = center - closestPoint;
                     Real distSqr = diff.MagnitudeSqr();
+
+                    // Compute exact support radius along contact normal direction for boxes/polygons
+                    Real r = col.Data.Radius;
+                    if (col.Type == ColliderType::Box && distSqr > 1e-8f) {
+                        Vec2 dirLocal = (diff * (1.0f / std::sqrt(distSqr))).Rotate(-trans.Rotation);
+                        r = std::abs(dirLocal.x) * col.Data.BoxHalfExtents.x
+                          + std::abs(dirLocal.y) * col.Data.BoxHalfExtents.y;
+                    }
 
                     if (distSqr < r * r && distSqr > 1e-8f) {
                         Real dist = std::sqrt(distSqr);
                         Vec2 edgeNorm = diff * (1.0f / dist);
                         Real pen = r - dist;
 
+                        if (rb.IsSleeping) { rb.IsSleeping = false; rb.SleepTimer = 0.0f; }
+
                         Real wRigid = rb.InverseMass;
-                        Real wNode = 0.5f; // Each edge endpoint absorbs half correction
+                        Real wNode = 0.5f * (rb1.InverseMass + rb2.InverseMass);
                         Real totalW = wRigid + wNode;
                         if (totalW > 0.0f) {
-                            trans.Position += edgeNorm * (pen * (wRigid / totalW));
-                            t1.Position -= edgeNorm * (pen * (0.5f * wNode / totalW));
-                            t2.Position -= edgeNorm * (pen * (0.5f * wNode / totalW));
-                            m_contacts.PushBack({rigidId, id1, edgeNorm, pen, {closestPoint}});
+                            Real lambda = pen / totalW;
+                            trans.Position += edgeNorm * (lambda * wRigid);
+                            if (!rb1.IsStatic) t1.Position -= edgeNorm * (lambda * 0.5f * rb1.InverseMass);
+                            if (!rb2.IsStatic) t2.Position -= edgeNorm * (lambda * 0.5f * rb2.InverseMass);
+                            m_contacts.PushBack({rigidId, id1, edgeNorm, pen, {closestPoint}, lambda});
                         }
                     }
                 }
@@ -2217,48 +2983,45 @@ namespace Velox {
         size_t n = softBody.Nodes.size();
         if (n < 3) return;
 
-        // 1. Fetch current positions and inverse masses
-        std::vector<Vec2> positions(n);
-        std::vector<Real> invMasses(n);
+        // 1. Fetch current positions and inverse masses into reusable scratch buffers
+        m_sbScratchPos.Resize(n);
+        m_sbScratchScalar.Resize(n);
         for (size_t i = 0; i < n; ++i) {
             EntityID node = softBody.Nodes[i];
             if (!m_entityManager->HasComponent<TransformComponent>(node)) return;
-            positions[i] = m_entityManager->GetComponent<TransformComponent>(node).Position;
-            invMasses[i] = m_entityManager->HasComponent<RigidBodyComponent>(node) ?
-                           m_entityManager->GetComponent<RigidBodyComponent>(node).InverseMass : 0.0f;
+            m_sbScratchPos[i] = m_entityManager->GetComponent<TransformComponent>(node).Position;
+            m_sbScratchScalar[i] = m_entityManager->HasComponent<RigidBodyComponent>(node) ?
+                                   m_entityManager->GetComponent<RigidBodyComponent>(node).InverseMass : 0.0f;
         }
 
         // 2. Compute current signed area (Shoelace formula).
-        //    TargetArea is also signed (negative for CW winding in screen-Y-down space).
         Real currentArea = 0.0f;
         for (size_t i = 0; i < n; ++i) {
             size_t next = (i + 1) % n;
-            currentArea += positions[i].x * positions[next].y - positions[next].x * positions[i].y;
+            currentArea += m_sbScratchPos[i].x * m_sbScratchPos[next].y
+                         - m_sbScratchPos[next].x * m_sbScratchPos[i].y;
         }
         currentArea *= 0.5f;
 
-        // 3. Compute constraint error: force current area back to TargetArea,
-        //    handling winding sign correctly to restore shape structural integrity.
+        // 3. Compute constraint error
         Real C = currentArea - softBody.TargetArea;
         Real maxC = std::abs(softBody.TargetArea) * 0.20f;
         if (C >  maxC) C =  maxC;
         if (C < -maxC) C = -maxC;
 
-        // Dead-zone: skip if error is negligible
         if (std::abs(C) < 0.5f) return;
 
-        // 5. Compute gradients: ∂A/∂p_k = 0.5*(y_{k+1}-y_{k-1}, x_{k-1}-x_{k+1})
-        //    These are computed once from snapshotted positions (pure Jacobi — no stale-hub bias).
-        std::vector<Vec2> grads(n);
+        // 5. Compute gradients into reusable scratch buffer
+        m_sbScratchGrads.Resize(n);
         Real denominator = 0.0f;
         for (size_t i = 0; i < n; ++i) {
             size_t prev = (i + n - 1) % n;
             size_t next = (i + 1) % n;
-            grads[i] = Vec2(
-                0.5f * (positions[next].y - positions[prev].y),
-                0.5f * (positions[prev].x - positions[next].x)
+            m_sbScratchGrads[i] = Vec2(
+                0.5f * (m_sbScratchPos[next].y - m_sbScratchPos[prev].y),
+                0.5f * (m_sbScratchPos[prev].x - m_sbScratchPos[next].x)
             );
-            denominator += invMasses[i] * grads[i].MagnitudeSqr();
+            denominator += m_sbScratchScalar[i] * m_sbScratchGrads[i].MagnitudeSqr();
         }
 
         denominator += softBody.AreaCompliance / (dt * dt);
@@ -2266,13 +3029,12 @@ namespace Velox {
 
         Real deltaLambda = -C / denominator;
 
-        // 6. Apply position corrections.
-        //    Clamp correction by a velocity budget scaled by the actual sub-step dt (e.g. 300 px/s).
+        // 6. Apply position corrections
         const Real maxCorrectionVel = 300.0f;
         const Real maxCorrection = maxCorrectionVel * dt;
         for (size_t i = 0; i < n; ++i) {
-            if (invMasses[i] > 0.0f) {
-                Vec2 corr = grads[i] * (deltaLambda * invMasses[i]);
+            if (m_sbScratchScalar[i] > 0.0f) {
+                Vec2 corr = m_sbScratchGrads[i] * (deltaLambda * m_sbScratchScalar[i]);
                 Real mag = corr.Magnitude();
                 if (mag > maxCorrection) corr = corr * (maxCorrection / mag);
                 auto& trans = m_entityManager->GetComponent<TransformComponent>(softBody.Nodes[i]);
@@ -2285,40 +3047,39 @@ namespace Velox {
         (void)id;
         (void)dt;
         size_t n = softBody.Nodes.size();
-        if (n == 0) return;
+        if (n == 0 || softBody.RestPositions.size() != n) return;
 
-        // 1. Fetch current positions and masses
-        std::vector<Vec2> x(n);
-        std::vector<Real> m(n);
+        // 1. Fetch current positions and masses into reusable scratch buffers
+        m_sbScratchPos.Resize(n);
+        m_sbScratchScalar.Resize(n);
         Real totalMass = 0.0f;
         Vec2 x_cm = {0.0f, 0.0f};
 
         for (size_t i = 0; i < n; ++i) {
             EntityID node = softBody.Nodes[i];
             if (!m_entityManager->HasComponent<TransformComponent>(node)) return;
-            x[i] = m_entityManager->GetComponent<TransformComponent>(node).Position;
+            m_sbScratchPos[i] = m_entityManager->GetComponent<TransformComponent>(node).Position;
             Real mass = 1.0f;
             if (m_entityManager->HasComponent<RigidBodyComponent>(node)) {
                 Real invM = m_entityManager->GetComponent<RigidBodyComponent>(node).InverseMass;
-                mass = invM > 0.0f ? 1.0f / invM : 1000.0f; // static behaves as heavy weight
+                mass = invM > 0.0f ? 1.0f / invM : 1000.0f;
             }
-            m[i] = mass;
+            m_sbScratchScalar[i] = mass;
             totalMass += mass;
-            x_cm += x[i] * mass;
+            x_cm += m_sbScratchPos[i] * mass;
         }
         if (totalMass < 0.0001f) return;
         x_cm = x_cm / totalMass;
 
         // 2. Build covariance matrix A = \sum m_i * (x_i - x_cm) * (x_0_i)^T
-        // Note: RestPositions are already local (relative to rest center of mass)
         Real Axx = 0, Axy = 0, Ayx = 0, Ayy = 0;
         for (size_t i = 0; i < n; ++i) {
-            Vec2 q = x[i] - x_cm;
+            Vec2 q = m_sbScratchPos[i] - x_cm;
             Vec2 p = softBody.RestPositions[i];
-            Axx += m[i] * q.x * p.x;
-            Axy += m[i] * q.x * p.y;
-            Ayx += m[i] * q.y * p.x;
-            Ayy += m[i] * q.y * p.y;
+            Axx += m_sbScratchScalar[i] * q.x * p.x;
+            Axy += m_sbScratchScalar[i] * q.x * p.y;
+            Ayx += m_sbScratchScalar[i] * q.y * p.x;
+            Ayy += m_sbScratchScalar[i] * q.y * p.y;
         }
 
         // 3. 2D Polar Decomposition: theta = atan2(Ayx - Axy, Axx + Ayy)
@@ -2326,18 +3087,21 @@ namespace Velox {
         Real cosT = std::cos(theta);
         Real sinT = std::sin(theta);
 
-        // 4. Pull nodes toward shape-matched target positions
+        // 4. Pull dynamic nodes toward shape-matched target positions (skip static pinned nodes)
         for (size_t i = 0; i < n; ++i) {
+            EntityID node = softBody.Nodes[i];
+            if (m_entityManager->HasComponent<RigidBodyComponent>(node)) {
+                const auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(node);
+                if (rb.IsStatic || rb.InverseMass <= 0.0f) continue;
+            }
             Vec2 p = softBody.RestPositions[i];
-            // Rotate rest position
             Vec2 rotatedRest = {
                 p.x * cosT - p.y * sinT,
                 p.x * sinT + p.y * cosT
             };
             Vec2 targetPos = rotatedRest + x_cm;
 
-            // Apply displacement delta based on stiffness
-            auto& trans = m_entityManager->GetComponent<TransformComponent>(softBody.Nodes[i]);
+            auto& trans = m_entityManager->GetComponent<TransformComponent>(node);
             trans.Position += (targetPos - trans.Position) * softBody.Stiffness;
         }
     }

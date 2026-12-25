@@ -49,6 +49,11 @@ public:
     }
 
     void Union(int32_t a, int32_t b) {
+        if (a < 0 || b < 0 ||
+            static_cast<size_t>(a) >= m_entityCount ||
+            static_cast<size_t>(b) >= m_entityCount) {
+            return;
+        }
         int32_t rootA = Find(a);
         int32_t rootB = Find(b);
         if (rootA == rootB) return;
@@ -56,12 +61,15 @@ public:
         if (m_rank[rootA] < m_rank[rootB]) {
             m_parent[rootA] = rootB;
             m_islandBodyCount[rootB] += m_islandBodyCount[rootA];
+            m_islandEnergy[rootB] += m_islandEnergy[rootA];
         } else if (m_rank[rootA] > m_rank[rootB]) {
             m_parent[rootB] = rootA;
             m_islandBodyCount[rootA] += m_islandBodyCount[rootB];
+            m_islandEnergy[rootA] += m_islandEnergy[rootB];
         } else {
             m_parent[rootB] = rootA;
             m_islandBodyCount[rootA] += m_islandBodyCount[rootB];
+            m_islandEnergy[rootA] += m_islandEnergy[rootB];
             m_rank[rootA]++;
         }
     }
