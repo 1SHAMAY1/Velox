@@ -1,7 +1,6 @@
 #include "JobSystem.h"
 
 #include <array>
-#include <cstdlib>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -109,10 +108,6 @@ namespace Velox {
     JobSystem::JobSystem() : m_impl(new Impl()) {
         uint32_t hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
-        if (const char* env = std::getenv("VELOX_THREADS")) {
-            const int req = std::atoi(env);
-            if (req > 0) hw = static_cast<uint32_t>(req);
-        }
         if (hw > MAX_WORKERS) hw = MAX_WORKERS;
         StartWorkers(hw);
     }
