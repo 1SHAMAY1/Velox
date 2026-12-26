@@ -1,10 +1,10 @@
-# 🧪 Testing & Validation Suite
+# Testing & Validation Suite
 
 Velox includes **26 automated CTest suites** (using Release-active `VELOX_CHECK` assertions) covering 2D & 3D math, ECS integrity, narrowphase & CCD accuracy, joint & soft-body convergence, 1-thread vs N-thread determinism, 18 headless 2D scenes + 8 headless 3D scenes, and live head-to-head accuracy benchmarks against **Box2D v2.4**, **Box3D**, **Jolt Physics v5.2**, and **Bullet Physics 3.25**.
 
 ---
 
-## 🏃 Running Tests & Benchmarks
+## Running Tests & Benchmarks
 
 ```bash
 # Run all 26 CTest suites
@@ -21,7 +21,7 @@ ctest --test-dir build --output-on-failure
 
 ---
 
-## 📋 Test Matrix (26 CTest Suites)
+## Test Matrix (26 CTest Suites)
 
 | Category | Suites | Focus |
 | :--- | :--- | :--- |
