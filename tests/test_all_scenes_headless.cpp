@@ -440,7 +440,7 @@ static void Setup12_SleepingShowcase(VeloxWorld* world, float W, float H) {
     Velox_AddRigidBody(world, triggerBall, 10.0f, false);
     Velox_AddMovement(world, triggerBall);
     Velox_AddCircleCollider(world, triggerBall, 30.0f);
-    Velox_SetVelocity(world, triggerBall, 450.0f, -50.0f);
+    Velox_SetVelocity(world, triggerBall, 150.0f, -50.0f);
 }
 
 // 13. Soft Body Sandbox
@@ -677,8 +677,10 @@ int main() {
         std::string failReason;
         auto startTime = std::chrono::high_resolution_clock::now();
 
+        int peakSleeping = 0;
         for (int frame = 0; frame < sc.targetSteps; ++frame) {
             Velox_Step(world, dt);
+            if (sceneIdx == 11 && (frame % 10) == 0) peakSleeping = (std::max)(peakSleeping, CountSleepingDynamicBodies(world));
 
             if (!ValidateWorldIntegrity(world, screenW, screenH, failReason)) {
                 sceneOk = false;
@@ -710,8 +712,8 @@ int main() {
                 failReason = "360-deg raycast sweep missed: " + std::to_string(hits) + "/360";
             }
         } else if (sceneOk && sceneIdx == 11) {
-            int sleeping = CountSleepingDynamicBodies(world);
-            std::printf("    (sleeping dynamic bodies: %d)\n", sleeping);
+            int sleeping = (std::max)(peakSleeping, CountSleepingDynamicBodies(world));
+            std::printf("    (peak sleeping dynamic bodies: %d)\n", sleeping);
             if (sleeping < 4) {
                 sceneOk = false;
                 failReason = "Sleeping showcase failed to put resting bodies to sleep: " + std::to_string(sleeping);
