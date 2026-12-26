@@ -638,15 +638,17 @@ static BenchRow BenchBox3D_Chain(int links, int frames) {
     return {"Box3D (Erin Catto)", "Distance Constraints (4 substeps)", avgMs, 1000.0 / avgMs, m1 > m0 ? (double)(m1 - m0) : 0.0};
 }
 
+static void JoltTraceImpl(const char* fmt, ...) {
+    va_list list; va_start(list, fmt);
+    std::vfprintf(stderr, fmt, list);
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+    va_end(list);
+}
+
 int main() {
     JPH::RegisterDefaultAllocator();
-    JPH::Trace = [](const char* fmt, ...) {
-        va_list list; va_start(list, fmt);
-        std::vfprintf(stderr, fmt, list);
-        std::fprintf(stderr, "\n");
-        std::fflush(stderr);
-        va_end(list);
-    };
+    JPH::Trace = JoltTraceImpl;
 #ifdef JPH_ENABLE_ASSERTS
     JPH::AssertFailed = [](const char* expr, const char* msg, const char* file, JPH::uint line) -> bool {
         std::fprintf(stderr, "[JOLT ASSERT] %s:%u: (%s) %s\n", file, line, expr, msg ? msg : "");
