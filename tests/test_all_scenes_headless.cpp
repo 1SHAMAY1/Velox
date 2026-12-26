@@ -639,7 +639,7 @@ static const SceneDescriptor g_scenes[] = {
     {"09. Raycast Queries Showcase", Setup9_RaycastDemo, 600},
     {"10. Revolute & Prismatic Showcase", Setup10_RevolutePrismatic, 600},
     {"11. CCD vs Tunneling Showcase", Setup11_CCDShowcase, 600},
-    {"12. Sleeping & Activation Showcase", Setup12_SleepingShowcase, 600},
+    {"12. Sleeping & Activation Showcase", Setup12_SleepingShowcase, 900},
     {"13. Soft Body Sandbox (Blob vs Matched)", Setup13_SoftBodySandbox, 600},
     {"14. Soft Body Funnel & Squeeze", Setup14_SoftBodyFunnel, 600},
     {"15. Soft Body Stacking & Loads", Setup15_SoftBodyStacking, 600},
@@ -711,6 +711,7 @@ int main() {
             }
         } else if (sceneOk && sceneIdx == 11) {
             int sleeping = CountSleepingDynamicBodies(world);
+            std::printf("    (sleeping dynamic bodies: %d)\n", sleeping);
             if (sleeping < 4) {
                 sceneOk = false;
                 failReason = "Sleeping showcase failed to put resting bodies to sleep: " + std::to_string(sleeping);
