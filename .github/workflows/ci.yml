@@ -5,56 +5,68 @@ on:
     branches: [ main, development ]
   pull_request:
     branches: [ main, development ]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform or compiler target to run"
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - linux
+          - macos
+          - windows-msvc
+          - windows-clang
+          - linux-gcc
+          - linux-clang
+          - macos-clang
+          - macos-xcode
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Select targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build matrix
+        id: set-matrix
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.platform || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          target = os.environ.get("TARGET", "all")
+          entries = [
+              {"id": "windows-msvc",  "group": "windows", "name": "Windows (MSVC)",  "os": "windows-latest", "cc": "cl",       "cxx": "cl",       "build_type": "Release", "cmake_args": ""},
+              {"id": "windows-clang", "group": "windows", "name": "Windows (Clang)", "os": "windows-latest", "cc": "clang-cl", "cxx": "clang-cl", "build_type": "Release", "cmake_args": "-T ClangCL"},
+              {"id": "linux-gcc",     "group": "linux",   "name": "Linux (GCC)",     "os": "ubuntu-latest",  "cc": "gcc",      "cxx": "g++",      "build_type": "Release", "cmake_args": ""},
+              {"id": "linux-clang",   "group": "linux",   "name": "Linux (Clang)",   "os": "ubuntu-latest",  "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": ""},
+              {"id": "macos-clang",   "group": "macos",   "name": "macOS (Clang)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": "-DCMAKE_OSX_ARCHITECTURES=x86_64"},
+              {"id": "macos-xcode",   "group": "macos",   "name": "macOS (Xcode)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": "-G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64"},
+          ]
+          selected = [e for e in entries if target == "all" or e["id"] == target or e["group"] == target]
+          if not selected:
+              raise SystemExit(f"Unknown target: {target}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps({'include': selected})}\n")
+          PY
+
   build-and-test:
     name: ${{ matrix.name }}
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - name: Windows (MSVC)
-            os: windows-latest
-            cc: cl
-            cxx: cl
-            build_type: Release
-            cmake_args: ""
-          - name: Windows (Clang)
-            os: windows-latest
-            cc: clang-cl
-            cxx: clang-cl
-            build_type: Release
-            cmake_args: "-T ClangCL"
-          - name: Linux (GCC)
-            os: ubuntu-latest
-            cc: gcc
-            cxx: g++
-            build_type: Release
-            cmake_args: ""
-          - name: Linux (Clang)
-            os: ubuntu-latest
-            cc: clang
-            cxx: clang++
-            build_type: Release
-            cmake_args: ""
-          - name: macOS (Clang)
-            os: macos-latest
-            cc: clang
-            cxx: clang++
-            build_type: Release
-            cmake_args: "-DCMAKE_OSX_ARCHITECTURES=x86_64"
-          - name: macOS (Xcode)
-            os: macos-latest
-            cc: clang
-            cxx: clang++
-            build_type: Release
-            cmake_args: "-G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64"
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout
