@@ -36,7 +36,7 @@ namespace Velox {
         Vec2 normal;       ///< Collision normal, pointing from B toward A.
         Real penetration = 0.0f;  ///< Signed penetration depth along the normal.
         Real normalLambda = 0.0f; ///< XPBD positional Lagrange multiplier (mass * distance).
-        std::array<Vec2, 4> contactPoints{}; ///< World-space contact manifold points (fixed stack).
+        std::array<Vec2, 2> contactPoints{}; ///< World-space contact manifold points (2D convex max = 2).
         uint8_t contactCount = 0;
 
         ContactInfo() = default;
@@ -44,12 +44,12 @@ namespace Velox {
             : idA(a), idB(b), normal(n), penetration(pen), normalLambda(lambda), contactCount(1) {
             contactPoints[0] = pt;
         }
-        ContactInfo(EntityID a, EntityID b, Vec2 n, Real pen, const std::array<Vec2, 4>& pts, uint8_t count, Real lambda = 0.0f)
+        ContactInfo(EntityID a, EntityID b, Vec2 n, Real pen, const std::array<Vec2, 2>& pts, uint8_t count, Real lambda = 0.0f)
             : idA(a), idB(b), normal(n), penetration(pen), normalLambda(lambda), contactPoints(pts), contactCount(count) {}
         ContactInfo(EntityID a, EntityID b, Vec2 n, Real pen, std::initializer_list<Vec2> pts, Real lambda = 0.0f)
             : idA(a), idB(b), normal(n), penetration(pen), normalLambda(lambda), contactCount(0) {
             for (const auto& pt : pts) {
-                if (contactCount < 4) {
+                if (contactCount < 2) {
                     contactPoints[contactCount++] = pt;
                 }
             }
@@ -137,6 +137,7 @@ namespace Velox {
         };
         PodVector<CandidatePair> m_candidatePairs; ///< Flat cache for unique broadphase pairs.
         PodVector<CandidatePair> m_coloredPairs;   ///< Candidate pairs grouped by conflict-free graph color.
+        PodVector<CandidatePair> m_nonCollidingPairs; ///< Active revolute/prismatic joint pairs (collideConnected = false).
 
         static constexpr uint32_t MAX_GRAPH_COLORS = 64;
         PodVector<uint64_t> m_entityColorMask;     ///< Reusable per-entity bitmask for O(E) greedy graph coloring.
@@ -179,19 +180,15 @@ namespace Velox {
         SensorCallback m_sensorCb = nullptr;
         void* m_sensorUserData = nullptr;
 
-        struct ContactPairKey {
-            EntityID idA;
-            EntityID idB;
-            bool operator==(const ContactPairKey& o) const { return idA == o.idA && idB == o.idB; }
+        struct ContactPairRecord {
+            uint64_t key; // (uint64_t(idA) << 32) | uint64_t(idB), with idA <= idB
+            Vec2 normal;
+            inline EntityID IdA() const { return static_cast<EntityID>(key >> 32); }
+            inline EntityID IdB() const { return static_cast<EntityID>(key & 0xFFFFFFFFu); }
         };
-        struct ContactPairKeyHash {
-            size_t operator()(const ContactPairKey& k) const {
-                return (size_t)k.idA ^ ((size_t)k.idB << 16);
-            }
-        };
-        std::unordered_map<ContactPairKey, Vec2, ContactPairKeyHash> m_persistentContacts;
-        std::unordered_map<ContactPairKey, bool, ContactPairKeyHash> m_persistentSensors;
-        std::unordered_map<ContactPairKey, Vec2, ContactPairKeyHash> m_currentContacts;
-        std::unordered_map<ContactPairKey, bool, ContactPairKeyHash> m_currentSensors;
+        PodVector<ContactPairRecord> m_persistentContacts;
+        PodVector<ContactPairRecord> m_currentContacts;
+        PodVector<uint64_t> m_persistentSensors;
+        PodVector<uint64_t> m_currentSensors;
     };
 }

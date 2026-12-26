@@ -18,7 +18,7 @@ public:
         m_rank.Resize(maxEntities);
         m_islandEnergy.Resize(maxEntities);
         m_islandBodyCount.Resize(maxEntities);
-        m_isSleepingIsland.Resize(maxEntities);
+        m_islandMinSleepTimer.Resize(maxEntities);
         Reset();
     }
 
@@ -28,7 +28,7 @@ public:
             m_rank[i] = 0;
             m_islandEnergy[i] = 0.0f;
             m_islandBodyCount[i] = 1;
-            m_isSleepingIsland[i] = 0;
+            m_islandMinSleepTimer[i] = 1e9f;
         }
     }
 
@@ -90,13 +90,28 @@ public:
         return avgEnergy < energyThresholdPerBody;
     }
 
+    void RecordSleepTimer(int32_t entityId, float timer) {
+        int32_t root = Find(entityId);
+        if (root >= 0 && static_cast<size_t>(root) < m_entityCount) {
+            if (timer < m_islandMinSleepTimer[root]) {
+                m_islandMinSleepTimer[root] = timer;
+            }
+        }
+    }
+
+    bool IsIslandReadyToSleep(int32_t entityId, float timeThreshold) {
+        int32_t root = Find(entityId);
+        if (root < 0 || static_cast<size_t>(root) >= m_entityCount) return false;
+        return m_islandMinSleepTimer[root] >= timeThreshold && m_islandMinSleepTimer[root] < 1e8f;
+    }
+
 private:
     size_t m_entityCount;
     PodVector<int32_t> m_parent;
-    PodVector<int32_t> m_rank;
+    PodVector<uint8_t> m_rank;
     PodVector<float> m_islandEnergy;
     PodVector<int32_t> m_islandBodyCount;
-    PodVector<uint8_t> m_isSleepingIsland;
+    PodVector<float> m_islandMinSleepTimer;
 };
 
 } // namespace Velox

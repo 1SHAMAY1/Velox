@@ -35,14 +35,11 @@ namespace Velox {
 
     class FlatSpatialHash {
     public:
-        explicit FlatSpatialHash(Real cellSize = 48.0f, uint32_t tableSize = 4096u)
+        explicit FlatSpatialHash(Real cellSize = 32.0f, uint32_t tableSize = 1024u)
             : m_cellSize(cellSize), m_invCellSize(1.0f / cellSize),
               m_tableSize(tableSize), m_tableMask(tableSize - 1u) {
             m_cellOffsets.Resize(m_tableSize + 1u);
             m_cellCounts.Resize(m_tableSize);
-            m_pendingCells.Reserve(2048);
-            m_pendingEntities.Reserve(2048);
-            m_entries.Reserve(2048);
             Clear();
         }
 

@@ -309,6 +309,8 @@ public:
         return (m_words[index / 64] & (1ULL << (index % 64))) != 0;
     }
 
+    size_t Size() const { return m_bitCount; }
+
     void ResetAll() {
         if (m_words && m_wordCount > 0) {
             std::memset(m_words, 0, m_wordCount * sizeof(uint64_t));

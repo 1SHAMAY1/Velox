@@ -550,9 +550,15 @@ extern "C" {
 
             auto node = em.CreateEntity();
             em.AddComponent(node, Velox::TransformComponent{{nx, ny}, 0.0f});
-            em.AddComponent(node, Velox::RigidBodyComponent{nodeMass, 1.0f / nodeMass, 0.01f, 100.0f, false});
-            em.GetComponent<RigidBodyComponent>(node).AllowSleep = false;
-            em.AddComponent(node, Velox::MovementComponent{});
+            Real nodeInertia = 0.5f * nodeMass * nodeRadius * nodeRadius;
+            Velox::RigidBodyComponent nodeRb{nodeMass, 1.0f / nodeMass, nodeInertia, 0.0f, false};
+            nodeRb.FixedRotation = true;
+            nodeRb.AllowSleep = false;
+            em.AddComponent(node, nodeRb);
+            Velox::MovementComponent nodeMove{};
+            nodeMove.LinearDamping = 0.5f;
+            nodeMove.AngularDamping = 0.5f;
+            em.AddComponent(node, nodeMove);
             
             Velox::ColliderComponent col;
             col.Type = Velox::ColliderType::Circle;
@@ -648,9 +654,15 @@ extern "C" {
 
             auto node = em.CreateEntity();
             em.AddComponent(node, Velox::TransformComponent{{nx, ny}, 0.0f});
-            em.AddComponent(node, Velox::RigidBodyComponent{nodeMass, 1.0f / nodeMass, 0.01f, 100.0f, false});
-            em.GetComponent<RigidBodyComponent>(node).AllowSleep = false;
-            em.AddComponent(node, Velox::MovementComponent{});
+            Real nodeInertia = 0.5f * nodeMass * nodeRadius * nodeRadius;
+            Velox::RigidBodyComponent nodeRb{nodeMass, 1.0f / nodeMass, nodeInertia, 0.0f, false};
+            nodeRb.FixedRotation = true;
+            nodeRb.AllowSleep = false;
+            em.AddComponent(node, nodeRb);
+            Velox::MovementComponent nodeMove{};
+            nodeMove.LinearDamping = 0.5f;
+            nodeMove.AngularDamping = 0.5f;
+            em.AddComponent(node, nodeMove);
 
             Velox::ColliderComponent col;
             col.Type = Velox::ColliderType::Circle;

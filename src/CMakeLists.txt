@@ -22,12 +22,6 @@ target_include_directories(Velox PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/api
 )
 
-# OpenMP
-find_package(OpenMP)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(Velox PUBLIC OpenMP::OpenMP_CXX)
-endif()
-
 # Compiler flags & optimizations
 if(MSVC)
     target_compile_options(Velox PRIVATE 
@@ -46,7 +40,7 @@ else()
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O2>
     )
-    if(VELOX_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i[3-6]86")
+    if(VELOX_SIMD)
         target_compile_options(Velox PRIVATE -mavx2)
     endif()
 endif()

@@ -46,6 +46,10 @@ namespace Velox {
         // Snapshot of pre-integration velocities for restitution gating
         Vec3 PrevVelocity = Vec3::Zero();
         Vec3 PrevAngularVelocity = Vec3::Zero();
+
+        // Snapshot of unconstrained predicted pose for cancellation-free velocity derivation
+        Vec3 PredictedPosition = Vec3::Zero();
+        Quat PredictedOrientation = Quat::Identity();
     };
 
     /**
@@ -180,8 +184,31 @@ namespace Velox {
                 return AABB3D(Vec3(-10000.0f), Vec3(10000.0f));
             }
             if (Type == Collider3DType::Sphere) {
-                Vec3 worldCenter = transform.Position + transform.Orientation.Rotate(CenterOffset);
+                Vec3 worldCenter = (CenterOffset.MagnitudeSquared() > 0.0f)
+                    ? (transform.Position + transform.Orientation.Rotate(CenterOffset))
+                    : transform.Position;
                 return AABB3D::FromCenterExtents(worldCenter, Vec3(Data.Radius * transform.Scale.x));
+            }
+            if (Type == Collider3DType::Box) {
+                Vec3 h(
+                    Data.BoxHalfExtents.x * transform.Scale.x,
+                    Data.BoxHalfExtents.y * transform.Scale.y,
+                    Data.BoxHalfExtents.z * transform.Scale.z
+                );
+                Quat q = (OrientationOffset.w == 1.0f && OrientationOffset.x == 0.0f &&
+                          OrientationOffset.y == 0.0f && OrientationOffset.z == 0.0f)
+                    ? transform.Orientation
+                    : (transform.Orientation * OrientationOffset);
+                Vec3 worldCenter = (CenterOffset.MagnitudeSquared() > 0.0f)
+                    ? (transform.Position + transform.Orientation.Rotate(CenterOffset * transform.Scale))
+                    : transform.Position;
+                Mat3 R = q.ToRotationMatrix();
+                Vec3 worldH(
+                    std::abs(R.m[0][0]) * h.x + std::abs(R.m[0][1]) * h.y + std::abs(R.m[0][2]) * h.z,
+                    std::abs(R.m[1][0]) * h.x + std::abs(R.m[1][1]) * h.y + std::abs(R.m[1][2]) * h.z,
+                    std::abs(R.m[2][0]) * h.x + std::abs(R.m[2][1]) * h.y + std::abs(R.m[2][2]) * h.z
+                );
+                return AABB3D(worldCenter - worldH, worldCenter + worldH);
             }
             AABB3D localAABB = ComputeLocalAABB();
             Vec3 scaledCenter = localAABB.Center() * transform.Scale;

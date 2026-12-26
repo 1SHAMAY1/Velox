@@ -58,24 +58,24 @@ namespace Velox {
     template <typename T>
     class ComponentArray : public IComponentArray {
     public:
-        static constexpr size_t INVALID_INDEX = static_cast<size_t>(-1);
+        static constexpr uint32_t INVALID_INDEX = UINT32_MAX;
 
         ComponentArray() {
-            m_sparseEntityMap.resize(128, INVALID_INDEX);
-            m_componentArray.reserve(32);
-            m_denseEntities.reserve(32);
+            m_sparseEntityMap.resize(32, INVALID_INDEX);
+            m_componentArray.reserve(16);
+            m_denseEntities.reserve(16);
         }
 
         /// Adds or overwrites `component` for `entity`.
         void InsertData(EntityID entity, T component) {
             if (entity >= m_sparseEntityMap.size()) {
-                m_sparseEntityMap.resize(std::max(m_sparseEntityMap.size() * 2, static_cast<size_t>(entity + 128)), INVALID_INDEX);
+                m_sparseEntityMap.resize(std::max(m_sparseEntityMap.size() * 2, static_cast<size_t>(entity + 64)), INVALID_INDEX);
             }
             if (m_sparseEntityMap[entity] != INVALID_INDEX) {
                 m_componentArray[m_sparseEntityMap[entity]] = std::move(component);
                 return;
             }
-            size_t newIndex = m_size;
+            uint32_t newIndex = static_cast<uint32_t>(m_size);
             m_sparseEntityMap[entity] = newIndex;
             m_denseEntities.push_back(entity);
             if (newIndex < m_componentArray.size()) {
@@ -90,8 +90,8 @@ namespace Velox {
         void RemoveData(EntityID entity) {
             if (entity >= m_sparseEntityMap.size() || m_sparseEntityMap[entity] == INVALID_INDEX) return;
 
-            size_t removedIndex = m_sparseEntityMap[entity];
-            size_t lastIndex = m_size - 1;
+            uint32_t removedIndex = m_sparseEntityMap[entity];
+            uint32_t lastIndex = static_cast<uint32_t>(m_size - 1);
 
             if (removedIndex != lastIndex) {
                 T lastComponent = m_componentArray[lastIndex];
@@ -140,7 +140,7 @@ namespace Velox {
 
     private:
         std::vector<T> m_componentArray;
-        std::vector<size_t> m_sparseEntityMap;
+        std::vector<uint32_t> m_sparseEntityMap;
         std::vector<EntityID> m_denseEntities;
         size_t m_size = 0;
     };
@@ -148,23 +148,26 @@ namespace Velox {
     /**
      * @brief Owns all entities and their components for a single World.
      *
-     * Entity IDs are recycled from a free list, and components are registered
-     * per-type up front via RegisterComponent<T>() before they can be used.
+     * Entity IDs are issued lazily via monotonic counter + free list on destroy,
+     * avoiding upfront queue allocation for unused entity slots.
      */
     class VELOX_API EntityManager {
     public:
-        /// Seeds the free list with every entity ID up to MAX_ENTITIES.
-        EntityManager() : m_aliveEntities(MAX_ENTITIES) {
-            for (EntityID i = 0; i < MAX_ENTITIES; ++i) {
-                m_availableEntities.push(i);
-            }
-        }
+        EntityManager() : m_aliveEntities(64) {}
 
-        /// Allocates and returns a fresh EntityID from the free list.
+        /// Allocates and returns a fresh EntityID (recycled first, else monotonic).
         EntityID CreateEntity() {
             assert(m_livingEntityCount < MAX_ENTITIES && "Too many entities in existence.");
-            EntityID id = m_availableEntities.front();
-            m_availableEntities.pop();
+            EntityID id = 0;
+            if (!m_freeIds.IsEmpty()) {
+                id = m_freeIds[m_freeIds.Size() - 1];
+                m_freeIds.PopBack();
+            } else {
+                id = m_nextEntityID++;
+            }
+            if (id >= m_aliveEntities.Size()) {
+                m_aliveEntities.Resize(std::max<size_t>(m_aliveEntities.Size() * 2, static_cast<size_t>(id + 64)));
+            }
             m_aliveEntities.Set(id);
             m_livingEntityCount++;
             if (id + 1 > m_maxEntityID) {
@@ -176,7 +179,7 @@ namespace Velox {
         /// Releases `entity` back to the pool and removes all of its components.
         /// Safely ignores out-of-range or already-destroyed entity IDs.
         void DestroyEntity(EntityID entity) {
-            if (entity >= MAX_ENTITIES || !m_aliveEntities.Test(entity)) {
+            if (entity >= m_aliveEntities.Size() || !m_aliveEntities.Test(entity)) {
                 return;
             }
 
@@ -192,13 +195,13 @@ namespace Velox {
             }
 
             m_aliveEntities.Clear(entity);
-            m_availableEntities.push(entity);
+            m_freeIds.PushBack(entity);
             m_livingEntityCount--;
         }
 
         /// Returns true if `entity` is currently alive.
         inline bool IsAlive(EntityID entity) const {
-            return entity < MAX_ENTITIES && m_aliveEntities.Test(entity);
+            return entity < m_aliveEntities.Size() && m_aliveEntities.Test(entity);
         }
 
         /// Returns 1 + highest EntityID ever allocated in this manager.
@@ -310,8 +313,9 @@ namespace Velox {
             return std::static_pointer_cast<ComponentArray<T>>(m_componentArrays[typeIndex]);
         }
         static const EntityID MAX_ENTITIES = 10000; ///< Upper bound on simultaneously live entities.
-        std::queue<EntityID> m_availableEntities;    ///< Free list of recyclable entity IDs.
-        Bitset m_aliveEntities;                      ///< Tracks live entities to guard against double-destroy.
+        EntityID m_nextEntityID = 0;                 ///< Lazy monotonic entity ID allocator.
+        PodVector<EntityID> m_freeIds;               ///< Recycled IDs from DestroyEntity().
+        Bitset m_aliveEntities;                      ///< Lazily-grown bitset of live entities.
         uint32_t m_livingEntityCount = 0;            ///< Number of entities currently allocated.
         EntityID m_maxEntityID = 0;                  ///< High-water mark (1 + max allocated EntityID).
         std::vector<std::function<void(EntityID)>> m_destroyCallbacks;

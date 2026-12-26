@@ -20,34 +20,19 @@
 #include <cmath>
 #include <algorithm>
 #include <bit>
-#if defined(VELOX_SIMD) && defined(__AVX2__)
-    #include <immintrin.h>
-    #define VELOX_USE_AVX2 1
-#else
-    #define VELOX_USE_AVX2 0
-#endif
+#include <immintrin.h>
 
 namespace Velox {
 
     // --- Sleep Constants ---
-    constexpr Real SLEEP_LINEAR_THRESHOLD  = 4.0f;    // px/s
-    constexpr Real SLEEP_ANGULAR_THRESHOLD = 0.08f;   // rad/s
+    constexpr Real SLEEP_LINEAR_THRESHOLD  = 10.0f;   // px/s (~0.16 px/frame at 60Hz)
+    constexpr Real SLEEP_ANGULAR_THRESHOLD = 0.15f;   // rad/s
     constexpr Real SLEEP_TIME_THRESHOLD    = 0.5f;    // seconds before sleeping
+    constexpr Real SLEEP_ISLAND_ENERGY_THRESHOLD = 0.5f * SLEEP_LINEAR_THRESHOLD * SLEEP_LINEAR_THRESHOLD; // mass-normalized specific KE
     constexpr Real TWO_PI                  = 6.2831853071795864769f;
 
     PhysicsSystem::PhysicsSystem(std::shared_ptr<EntityManager> entityManager)
         : m_entityManager(entityManager) {
-        m_contacts.Reserve(512);
-        m_candidatePairs.Reserve(1024);
-        m_coloredPairs.Reserve(1024);
-        m_pairColors.Reserve(1024);
-        m_entityColorMask.Resize(1024);
-        m_broadphaseAABBs.Reserve(512);
-        m_queryStamps.Resize(1024);
-        m_chunkContacts.resize(16);
-        for (auto& buf : m_chunkContacts) {
-            buf.Reserve(32);
-        }
         if (m_entityManager) {
             m_entityManager->AddDestroyCallback([this](EntityID id) {
                 OnEntityDestroyed(id);
@@ -92,7 +77,6 @@ namespace Velox {
         }
 
         const auto& entities = m_entityManager->GetEntitiesWithComponent<RigidBodyComponent>();
-        const int nEntities = static_cast<int>(entities.size());
 
         // Run Broadphase & build conflict-free color batches ONCE per frame
         UpdateBroadphase(dt);
@@ -102,8 +86,8 @@ namespace Velox {
         const int subSteps = 4;
         Real subDt = dt / (Real)subSteps;
 
-        // Initialize island manager sized by max EntityID (not rigid-body count)
-        size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), entities.size() + 1024);
+        // Initialize island manager sized strictly to live EntityID high-water mark (no +1024 waste)
+        size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), 1);
         m_islandManager.Initialize(maxIdCap);
 
         auto* softBodyArray = m_entityManager->GetComponentArrayFast<SoftBodyComponent>();
@@ -112,7 +96,7 @@ namespace Velox {
         auto* prismArray = m_entityManager->GetComponentArrayFast<PrismaticJointComponent>();
         auto* gearArray = m_entityManager->GetComponentArrayFast<GearJointComponent>();
         auto* pulleyArray = m_entityManager->GetComponentArrayFast<PulleyJointComponent>();
-        auto* moveArrayStep = m_entityManager->GetComponentArrayFast<MovementComponent>();
+        auto* colArrayStep = m_entityManager->GetComponentArrayFast<ColliderComponent>();
 
         bool hasSoftBodies = softBodyArray && !softBodyArray->GetDenseEntities().empty();
         bool hasRevJoints = revArray && !revArray->GetDenseEntities().empty();
@@ -120,24 +104,12 @@ namespace Velox {
         bool hasGearJoints = gearArray && !gearArray->GetDenseEntities().empty();
         bool hasPulleyJoints = pulleyArray && !pulleyArray->GetDenseEntities().empty();
 
-        m_currentContacts.clear();
-        m_currentSensors.clear();
+        const bool hasCallbacks = (m_collisionBeginCb != nullptr || m_collisionEndCb != nullptr || m_sensorCb != nullptr);
+        m_currentContacts.Clear();
+        m_currentSensors.Clear();
 
         for (int s = 0; s < subSteps; ++s) {
-            // Snapshot velocity per sub-step so restitution acts on genuine approach velocity
-            if (moveArrayStep && nEntities > 0) {
-                JobSystem::Get().ParallelFor(static_cast<uint32_t>(nEntities), 128u, [&](uint32_t start, uint32_t end, uint32_t) {
-                    for (uint32_t i = start; i < end; ++i) {
-                        EntityID id = entities[i];
-                        if (moveArrayStep->HasData(id)) {
-                            auto& move = moveArrayStep->GetData(id);
-                            move.PrevVelocity = move.Velocity;
-                            move.PrevAngularVelocity = move.AngularVelocity;
-                        }
-                    }
-                });
-            }
-
+            // PrevVelocity snapshot is fused directly into Integrate() for zero extra passes/barriers
             Integrate(subDt);
 
             for (const auto& b : behaviors) {
@@ -148,22 +120,27 @@ namespace Velox {
             if (hasSoftBodies) SolveSoftBodies(subDt);
             SolveConstraints(subDt);
 
-            // Accumulate contacts & sensors across sub-steps
-            for (const auto& contact : m_contacts) {
-                bool swapped = contact.idA > contact.idB;
-                EntityID a = swapped ? contact.idB : contact.idA;
-                EntityID b = swapped ? contact.idA : contact.idB;
-                ContactPairKey key{a, b};
-                Vec2 orientedNormal = swapped ? (contact.normal * -1.0f) : contact.normal;
+            // Accumulate contacts & sensors (all substeps if callbacks are registered, else final substep for sleep/islands)
+            if (hasCallbacks || s == subSteps - 1) {
+                for (size_t ci = 0; ci < m_contacts.Size(); ++ci) {
+                    const auto& contact = m_contacts[ci];
+                    bool swapped = contact.idA > contact.idB;
+                    EntityID a = swapped ? contact.idB : contact.idA;
+                    EntityID b = swapped ? contact.idA : contact.idB;
+                    uint64_t key = (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+                    Vec2 orientedNormal = swapped ? (contact.normal * -1.0f) : contact.normal;
 
-                bool isSensor = false;
-                if (m_entityManager->HasComponent<ColliderComponent>(a) && m_entityManager->GetComponent<ColliderComponent>(a).IsSensor) isSensor = true;
-                if (m_entityManager->HasComponent<ColliderComponent>(b) && m_entityManager->GetComponent<ColliderComponent>(b).IsSensor) isSensor = true;
+                    bool isSensor = false;
+                    if (colArrayStep) {
+                        if (colArrayStep->HasData(a) && colArrayStep->GetData(a).IsSensor) isSensor = true;
+                        if (colArrayStep->HasData(b) && colArrayStep->GetData(b).IsSensor) isSensor = true;
+                    }
 
-                if (isSensor) {
-                    m_currentSensors[key] = true;
-                } else {
-                    m_currentContacts[key] = orientedNormal;
+                    if (isSensor) {
+                        m_currentSensors.PushBack(key);
+                    } else {
+                        m_currentContacts.PushBack({key, orientedNormal});
+                    }
                 }
             }
 
@@ -173,6 +150,31 @@ namespace Velox {
             if (hasPulleyJoints) SolvePulleyJoints(subDt);
             DeriveVelocities(subDt);
             ResolveVelocities(subDt);
+        }
+
+        // Sort & deduplicate flat contact/sensor arrays once per frame (zero heap alloc)
+        if (m_currentContacts.Size() > 1) {
+            std::sort(m_currentContacts.Data(), m_currentContacts.Data() + m_currentContacts.Size(),
+                      [](const ContactPairRecord& lhs, const ContactPairRecord& rhs) { return lhs.key < rhs.key; });
+            size_t write = 0;
+            for (size_t read = 0; read < m_currentContacts.Size(); ++read) {
+                if (write == 0 || m_currentContacts[read].key != m_currentContacts[write - 1].key) {
+                    m_currentContacts[write++] = m_currentContacts[read];
+                } else {
+                    m_currentContacts[write - 1].normal = m_currentContacts[read].normal;
+                }
+            }
+            m_currentContacts.Resize(write);
+        }
+        if (m_currentSensors.Size() > 1) {
+            std::sort(m_currentSensors.Data(), m_currentSensors.Data() + m_currentSensors.Size());
+            size_t write = 0;
+            for (size_t read = 0; read < m_currentSensors.Size(); ++read) {
+                if (write == 0 || m_currentSensors[read] != m_currentSensors[write - 1]) {
+                    m_currentSensors[write++] = m_currentSensors[read];
+                }
+            }
+            m_currentSensors.Resize(write);
         }
 
         // Island-level sleep propagation: union contacts AND active joints
@@ -185,8 +187,8 @@ namespace Velox {
             }
         };
 
-        for (const auto& kv : m_currentContacts) {
-            unionDynamicPair(kv.first.idA, kv.first.idB);
+        for (size_t i = 0; i < m_currentContacts.Size(); ++i) {
+            unionDynamicPair(m_currentContacts[i].IdA(), m_currentContacts[i].IdB());
         }
         auto unionJointArray = [&](auto* arr) {
             if (!arr) return;
@@ -207,20 +209,33 @@ namespace Velox {
             auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
             if (rb.IsStatic) continue;
 
-            float ke = 0.5f * rb.Mass * move.Velocity.MagnitudeSqr()
-                     + 0.5f * rb.Inertia * move.AngularVelocity * move.AngularVelocity;
-            m_islandManager.AddKineticEnergy(static_cast<int32_t>(id), ke);
+            // Mass-normalized specific kinetic energy so heavy resting bodies sleep at the same speed threshold as light ones
+            Real specificRotTerm = (rb.Mass > 1e-6f) ? (rb.Inertia * rb.InverseMass) : 1.0f;
+            float specificKE = 0.5f * move.Velocity.MagnitudeSqr()
+                             + 0.5f * specificRotTerm * move.AngularVelocity * move.AngularVelocity;
+            m_islandManager.AddKineticEnergy(static_cast<int32_t>(id), specificKE);
         }
 
-        // Single-source sleep evaluation (once per frame, no double increment)
+        // Single-source island-lockstep sleep evaluation (once per frame)
+        // Pass 1: Update per-body SleepTimer and record minimum timer per island
         for (auto id : entities) {
             auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
-            if (rb.IsStatic || !rb.AllowSleep) continue;
-            if (m_entityManager->HasComponent<SoftBodyComponent>(id)) continue;
+            if (rb.IsStatic) continue;
 
-            // Also skip softbody nodes (GroupId != -1)
-            if (m_entityManager->HasComponent<ColliderComponent>(id)) {
-                if (m_entityManager->GetComponent<ColliderComponent>(id).GroupId != -1) continue;
+            bool canSleep = rb.AllowSleep && !m_entityManager->HasComponent<SoftBodyComponent>(id);
+            if (canSleep && m_entityManager->HasComponent<ColliderComponent>(id)) {
+                if (m_entityManager->GetComponent<ColliderComponent>(id).GroupId != -1) canSleep = false;
+            }
+
+            if (!canSleep) {
+                rb.SleepTimer = 0.0f;
+                m_islandManager.RecordSleepTimer(static_cast<int32_t>(id), 0.0f);
+                continue;
+            }
+
+            if (rb.IsSleeping) {
+                m_islandManager.RecordSleepTimer(static_cast<int32_t>(id), SLEEP_TIME_THRESHOLD);
+                continue;
             }
 
             bool bodySlow = true;
@@ -230,18 +245,26 @@ namespace Velox {
                         && (std::abs(move.AngularVelocity) < SLEEP_ANGULAR_THRESHOLD);
             }
 
-            if (bodySlow && m_islandManager.IsIslandSettled(static_cast<int32_t>(id), 8.0f)) {
+            if (bodySlow && m_islandManager.IsIslandSettled(static_cast<int32_t>(id), SLEEP_ISLAND_ENERGY_THRESHOLD)) {
                 rb.SleepTimer += dt;
-                if (rb.SleepTimer >= SLEEP_TIME_THRESHOLD) {
-                    rb.IsSleeping = true;
-                    if (m_entityManager->HasComponent<MovementComponent>(id)) {
-                        auto& move = m_entityManager->GetComponent<MovementComponent>(id);
-                        move.Velocity = {0.0f, 0.0f};
-                        move.AngularVelocity = 0.0f;
-                    }
-                }
             } else {
                 rb.SleepTimer = 0.0f;
+            }
+            m_islandManager.RecordSleepTimer(static_cast<int32_t>(id), rb.SleepTimer);
+        }
+
+        // Pass 2: Put entire settled islands to sleep in lockstep so neighbors don't wake each other
+        for (auto id : entities) {
+            auto& rb = m_entityManager->GetComponent<RigidBodyComponent>(id);
+            if (rb.IsStatic || rb.IsSleeping || !rb.AllowSleep) continue;
+            if (rb.SleepTimer >= SLEEP_TIME_THRESHOLD &&
+                m_islandManager.IsIslandReadyToSleep(static_cast<int32_t>(id), SLEEP_TIME_THRESHOLD)) {
+                rb.IsSleeping = true;
+                if (m_entityManager->HasComponent<MovementComponent>(id)) {
+                    auto& move = m_entityManager->GetComponent<MovementComponent>(id);
+                    move.Velocity = {0.0f, 0.0f};
+                    move.AngularVelocity = 0.0f;
+                }
             }
         }
 
@@ -249,44 +272,85 @@ namespace Velox {
             b->OnPostStep(*m_entityManager, dt);
         }
 
-        // --- Event-Based Architecture & Broken Contact Wake-Up ---
-
-        // 1. Check Broken Contacts & Collision Ends (Wakes sleeping bodies when supporting objects move/disappear)
-        for (const auto& kv : m_persistentContacts) {
-            if (m_currentContacts.find(kv.first) == m_currentContacts.end()) {
-                WakeBody(kv.first.idA);
-                WakeBody(kv.first.idB);
+        // --- Event-Based Architecture & Broken Contact Wake-Up (Zero-Heap Sorted Merge) ---
+        {
+            size_t pi = 0, ci = 0;
+            const size_t pSize = m_persistentContacts.Size();
+            const size_t cSize = m_currentContacts.Size();
+            while (pi < pSize && ci < cSize) {
+                uint64_t pk = m_persistentContacts[pi].key;
+                uint64_t ck = m_currentContacts[ci].key;
+                if (pk < ck) {
+                    EntityID a = m_persistentContacts[pi].IdA();
+                    EntityID b = m_persistentContacts[pi].IdB();
+                    WakeBody(a);
+                    WakeBody(b);
+                    if (m_collisionEndCb) {
+                        const Vec2& n = m_persistentContacts[pi].normal;
+                        m_collisionEndCb(a, b, n.x, n.y, m_collisionEndUserData);
+                    }
+                    ++pi;
+                } else if (ck < pk) {
+                    if (m_collisionBeginCb) {
+                        const Vec2& n = m_currentContacts[ci].normal;
+                        m_collisionBeginCb(m_currentContacts[ci].IdA(), m_currentContacts[ci].IdB(), n.x, n.y, m_collisionBeginUserData);
+                    }
+                    ++ci;
+                } else {
+                    ++pi;
+                    ++ci;
+                }
+            }
+            while (pi < pSize) {
+                EntityID a = m_persistentContacts[pi].IdA();
+                EntityID b = m_persistentContacts[pi].IdB();
+                WakeBody(a);
+                WakeBody(b);
                 if (m_collisionEndCb) {
-                    m_collisionEndCb(kv.first.idA, kv.first.idB, kv.second.x, kv.second.y, m_collisionEndUserData);
+                    const Vec2& n = m_persistentContacts[pi].normal;
+                    m_collisionEndCb(a, b, n.x, n.y, m_collisionEndUserData);
+                }
+                ++pi;
+            }
+            if (m_collisionBeginCb) {
+                while (ci < cSize) {
+                    const Vec2& n = m_currentContacts[ci].normal;
+                    m_collisionBeginCb(m_currentContacts[ci].IdA(), m_currentContacts[ci].IdB(), n.x, n.y, m_collisionBeginUserData);
+                    ++ci;
                 }
             }
         }
 
-        // 2. Check Collision Begins
-        if (m_collisionBeginCb) {
-            for (const auto& kv : m_currentContacts) {
-                if (m_persistentContacts.find(kv.first) == m_persistentContacts.end()) {
-                    m_collisionBeginCb(kv.first.idA, kv.first.idB, kv.second.x, kv.second.y, m_collisionBeginUserData);
-                }
-            }
-        }
-
-        // 3. Check Sensor Triggers (Enter / Exit)
         if (m_sensorCb) {
-            for (const auto& kv : m_currentSensors) {
-                if (m_persistentSensors.find(kv.first) == m_persistentSensors.end()) {
-                    m_sensorCb(kv.first.idA, kv.first.idB, true, m_sensorUserData); // Entered
+            size_t pi = 0, ci = 0;
+            const size_t pSize = m_persistentSensors.Size();
+            const size_t cSize = m_currentSensors.Size();
+            while (pi < pSize && ci < cSize) {
+                uint64_t pk = m_persistentSensors[pi];
+                uint64_t ck = m_currentSensors[ci];
+                if (pk < ck) {
+                    m_sensorCb(static_cast<EntityID>(pk >> 32), static_cast<EntityID>(pk & 0xFFFFFFFFu), false, m_sensorUserData);
+                    ++pi;
+                } else if (ck < pk) {
+                    m_sensorCb(static_cast<EntityID>(ck >> 32), static_cast<EntityID>(ck & 0xFFFFFFFFu), true, m_sensorUserData);
+                    ++ci;
+                } else {
+                    ++pi;
+                    ++ci;
                 }
             }
-            for (const auto& kv : m_persistentSensors) {
-                if (m_currentSensors.find(kv.first) == m_currentSensors.end()) {
-                    m_sensorCb(kv.first.idA, kv.first.idB, false, m_sensorUserData); // Exited
-                }
+            while (pi < pSize) {
+                uint64_t pk = m_persistentSensors[pi++];
+                m_sensorCb(static_cast<EntityID>(pk >> 32), static_cast<EntityID>(pk & 0xFFFFFFFFu), false, m_sensorUserData);
+            }
+            while (ci < cSize) {
+                uint64_t ck = m_currentSensors[ci++];
+                m_sensorCb(static_cast<EntityID>(ck >> 32), static_cast<EntityID>(ck & 0xFFFFFFFFu), true, m_sensorUserData);
             }
         }
 
-        m_persistentContacts.swap(m_currentContacts);
-        m_persistentSensors.swap(m_currentSensors);
+        std::swap(m_persistentContacts, m_currentContacts);
+        std::swap(m_persistentSensors, m_currentSensors);
     }
 
     /// Drives non-collision gameplay behaviours each frame: force fields, rotation
@@ -445,7 +509,7 @@ namespace Velox {
 
         const size_t maxId = m_entityManager->GetMaxEntityID();
         if (m_entityAABBs.Size() < maxId) {
-            m_entityAABBs.Resize(maxId + 256);
+            m_entityAABBs.Resize(maxId);
         }
 
         const Real sweepDt = 1.0f / 60.0f;
@@ -542,13 +606,29 @@ namespace Velox {
     void PhysicsSystem::UpdateBroadphase(Real dt) {
         (void)dt;
         m_candidatePairs.Clear();
+        m_nonCollidingPairs.Clear();
         PopulateSpatialHash();
         if (m_broadphaseAABBs.IsEmpty()) return;
+
+        // Gather active revolute & prismatic joint pairs (collideConnected = false by default)
+        auto addNonColliding = [&](auto* arr) {
+            if (!arr) return;
+            for (EntityID jid : arr->GetDenseEntities()) {
+                const auto& j = arr->GetData(jid);
+                if (!j.IsActive) continue;
+                EntityID a = j.EntityA < j.EntityB ? j.EntityA : j.EntityB;
+                EntityID b = j.EntityA < j.EntityB ? j.EntityB : j.EntityA;
+                m_nonCollidingPairs.PushBack({a, b});
+            }
+        };
+        addNonColliding(m_entityManager->GetComponentArrayFast<RevoluteJointComponent>());
+        addNonColliding(m_entityManager->GetComponentArrayFast<PrismaticJointComponent>());
+        const bool hasNonColliding = !m_nonCollidingPairs.IsEmpty();
 
         auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
         const size_t maxId = m_entityManager->GetMaxEntityID();
         if (m_queryStamps.Size() < maxId) {
-            m_queryStamps.Resize(maxId + 256);
+            m_queryStamps.Resize(maxId);
         }
 
         // Query candidate pairs via Compact CSR FlatSpatialHash with exact AABB pre-filtering
@@ -569,6 +649,16 @@ namespace Velox {
                     if (ea.aabb.Overlaps(m_entityAABBs[idB])) {
                         bool isBStatic = rbArray && rbArray->HasData(idB) && rbArray->GetData(idB).IsStatic;
                         if (!isAStatic || !isBStatic) {
+                            if (hasNonColliding) {
+                                bool skip = false;
+                                for (size_t k = 0; k < m_nonCollidingPairs.Size(); ++k) {
+                                    if (m_nonCollidingPairs[k].first == idA && m_nonCollidingPairs[k].second == idB) {
+                                        skip = true;
+                                        break;
+                                    }
+                                }
+                                if (skip) return true;
+                            }
                             m_candidatePairs.PushBack({idA, idB});
                         }
                     }
@@ -583,9 +673,9 @@ namespace Velox {
     /// in parallel across Velox::JobSystem with zero data races and deterministic order.
     void PhysicsSystem::BuildConstraintBatches() {
         auto* rbArray = m_entityManager->GetComponentArrayFast<RigidBodyComponent>();
-        const size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), 1024);
+        const size_t maxIdCap = std::max<size_t>(m_entityManager->GetMaxEntityID(), 1);
         if (m_entityColorMask.Size() < maxIdCap) {
-            m_entityColorMask.Resize(maxIdCap + 1024);
+            m_entityColorMask.Resize(maxIdCap);
         }
 
         // --- 1. Color Candidate Collision Pairs ---
@@ -707,8 +797,7 @@ namespace Velox {
         const Real gx = m_gravity.x;
         const Real gy = m_gravity.y;
 
-        JobSystem::Get().ParallelFor(n, 128u, [&](uint32_t start, uint32_t end, uint32_t) {
-#if VELOX_USE_AVX2
+        JobSystem::Get().ParallelFor(n, 512u, [&](uint32_t start, uint32_t end, uint32_t) {
             const __m256 vDt = _mm256_set1_ps(dt);
             const __m256 vGx = _mm256_set1_ps(gx);
             const __m256 vGy = _mm256_set1_ps(gy);
@@ -764,10 +853,14 @@ namespace Velox {
                 if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
 
                 auto& rb = rbArray->GetData(id);
+                auto& move = moveArray->GetData(id);
+                // Fused per-substep pre-integration velocity snapshot for restitution
+                move.PrevVelocity = move.Velocity;
+                move.PrevAngularVelocity = move.AngularVelocity;
+
                 if (rb.IsStatic || rb.IsSleeping) continue;
 
                 auto& transform = transArray->GetData(id);
-                auto& move = moveArray->GetData(id);
 
                 move.PrevPosition = transform.Position;
                 move.PrevRotation = transform.Rotation;
@@ -796,38 +889,6 @@ namespace Velox {
                 if (++lane == 8) flushBatch();
             }
             flushBatch();
-#else
-            for (uint32_t i = start; i < end; ++i) {
-                EntityID id = entities[i];
-                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
-
-                auto& rb = rbArray->GetData(id);
-                if (rb.IsStatic || rb.IsSleeping) continue;
-
-                auto& transform = transArray->GetData(id);
-                auto& move = moveArray->GetData(id);
-
-                move.PrevPosition = transform.Position;
-                move.PrevRotation = transform.Rotation;
-
-                move.Force += m_gravity * rb.Mass;
-
-                Vec2 acceleration = move.Force * rb.InverseMass;
-                move.Velocity += acceleration * dt;
-                transform.Position += move.Velocity * dt;
-                
-                if (rb.FixedRotation) {
-                    move.AngularVelocity = 0.0f;
-                } else {
-                    Real angularAccel = move.Torque * rb.InverseInertia;
-                    move.AngularVelocity += angularAccel * dt;
-                    transform.Rotation += move.AngularVelocity * dt;
-                }
-
-                move.Force = Vec2(0,0);
-                move.Torque = 0.0f;
-            }
-#endif
         });
     }
 
@@ -839,7 +900,7 @@ namespace Velox {
     static uint8_t ClipPolygonManifold(const Vec2* vertsA, size_t countA,
                                        const Vec2* vertsB, size_t countB,
                                        const Vec2& normalBtoA,
-                                       std::array<Vec2, 4>& outContacts) {
+                                       std::array<Vec2, 2>& outContacts) {
         if (countA < 2 || countB < 2) return 0;
 
         auto findBestFace = [](const Vec2* verts, size_t count, const Vec2& dir, Vec2& v1, Vec2& v2) {
@@ -914,7 +975,7 @@ namespace Velox {
         Real refMax = refOutNormal.Dot(refV1);
         uint8_t count = 0;
         for (int i = 0; i < n2; ++i) {
-            if (refOutNormal.Dot(clipped2[i]) <= refMax + 0.05f && count < 4) {
+            if (refOutNormal.Dot(clipped2[i]) <= refMax + 0.05f && count < 2) {
                 outContacts[count++] = clipped2[i];
             }
         }
@@ -931,6 +992,16 @@ namespace Velox {
         auto* moveArray = m_entityManager->GetComponentArrayFast<MovementComponent>();
         auto* matArray = m_entityManager->GetComponentArrayFast<PhysicalMaterialComponent>();
         if (!colArray || !transArray || !rbArray) return;
+
+        // Helper: returns true if both bodies are static or sleeping (keep resting contact alive without waking/disturbing)
+        auto wakeOrSkipInactive = [](RigidBodyComponent& a, RigidBodyComponent& b) -> bool {
+            bool aInactive = a.IsStatic || a.IsSleeping;
+            bool bInactive = b.IsStatic || b.IsSleeping;
+            if (aInactive && bInactive) return true;
+            if (!a.IsStatic && a.IsSleeping) { a.IsSleeping = false; a.SleepTimer = 0.0f; }
+            if (!b.IsStatic && b.IsSleeping) { b.IsSleeping = false; b.SleepTimer = 0.0f; }
+            return false;
+        };
 
         // Narrowphase entry point: resolves one candidate pair by dispatching to the
         // shape-specific solver below based on each entity's ColliderType.
@@ -998,11 +1069,10 @@ namespace Velox {
                     Real dist = std::sqrt(distSqr);
                     n = n * (1.0f / dist);
                     Real rawPen = radiusSum - dist;
-                    Real e = 0.5f;
-                    if (matArray && matArray->HasData(idA) && matArray->HasData(idB)) {
-                        e = std::min(matArray->GetData(idA).Restitution,
-                                     matArray->GetData(idB).Restitution);
-                    }
+                    static constexpr PhysicalMaterialComponent kDefaultMaterial{};
+                    const auto& matA = (matArray && matArray->HasData(idA)) ? matArray->GetData(idA) : kDefaultMaterial;
+                    const auto& matB = (matArray && matArray->HasData(idB)) ? matArray->GetData(idB) : kDefaultMaterial;
+                    Real e = std::min(matA.Restitution, matB.Restitution);
                     // For pure elastic collisions, use full penetration; otherwise apply contact slop and relaxation
                     Real penetration = (e >= 0.95f) ? rawPen : std::max(0.0f, rawPen - 0.1f) * 0.8f;
 
@@ -1011,10 +1081,10 @@ namespace Velox {
                         return;
                     }
 
-                    // Wake up bodies only on genuine contact (above slop or hit by awake body)
-                    if (rawPen > 0.1f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
-                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
+                    // Only wake sleeping body when hit by an awake dynamic body
+                    if (wakeOrSkipInactive(rbA, rbB)) {
+                        outContacts.PushBack({idA, idB, n, rawPen, {posB + n * colB.Data.Radius}, 0.0f});
+                        return;
                     }
                     
                     Real w1 = rbA.InverseMass;
@@ -1124,10 +1194,10 @@ namespace Velox {
                         return;
                     }
 
-                    // Wake up bodies on genuine contact
-                    if (rawPen > 0.1f || (!cRb.IsStatic && !cRb.IsSleeping) || (!bRb.IsStatic && !bRb.IsSleeping)) {
-                        if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                        if (!bRb.IsStatic && bRb.IsSleeping) { bRb.IsSleeping = false; bRb.SleepTimer = 0.0f; }
+                    // Only wake sleeping body when hit by an awake dynamic body
+                    if (wakeOrSkipInactive(cRb, bRb)) {
+                        outContacts.PushBack({circleID, boxID, n, rawPen, {closestWorld}, 0.0f});
+                        return;
                     }
 
                     Real w1 = cRb.InverseMass;
@@ -1176,7 +1246,7 @@ namespace Velox {
                         n = delta.y < 0.0f ? Vec2(0.0f, -1.0f) : Vec2(0.0f, 1.0f);
                     }
 
-                    std::array<Vec2, 4> contactPoints{};
+                    std::array<Vec2, 2> contactPoints{};
                     uint8_t count = 0;
 
                     if (ox < oy) {
@@ -1204,10 +1274,10 @@ namespace Velox {
                         return;
                     }
 
-                    // Wake up bodies only on genuine overlap beyond slop or moving awake contact
-                    if (penetration > 0.05f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
-                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
+                    // Only wake sleeping body when hit by an awake dynamic body
+                    if (wakeOrSkipInactive(rbA, rbB)) {
+                        outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, 0.0f));
+                        return;
                     }
 
                     Real w1 = rbA.InverseMass;
@@ -1282,7 +1352,7 @@ namespace Velox {
                         posB + axes[2] * halfB.x - axes[3] * halfB.y
                     };
 
-                    std::array<Vec2, 4> contactPoints{};
+                    std::array<Vec2, 2> contactPoints{};
                     uint8_t count = ClipPolygonManifold(cornersA, 4, cornersB, 4, n, contactPoints);
                     if (count == 0) {
                         // Deeply embedded vertex fallback: pick deepest vertex of A in B
@@ -1301,10 +1371,10 @@ namespace Velox {
                         return;
                     }
 
-                    // Wake up bodies on genuine overlap beyond slop or moving awake contact
-                    if (rawPen > 0.05f || (!rbA.IsStatic && !rbA.IsSleeping) || (!rbB.IsStatic && !rbB.IsSleeping)) {
-                        if (!rbA.IsStatic && rbA.IsSleeping) { rbA.IsSleeping = false; rbA.SleepTimer = 0.0f; }
-                        if (!rbB.IsStatic && rbB.IsSleeping) { rbB.IsSleeping = false; rbB.SleepTimer = 0.0f; }
+                    // Only wake sleeping body when hit by an awake dynamic body
+                    if (wakeOrSkipInactive(rbA, rbB)) {
+                        outContacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count, 0.0f));
+                        return;
                     }
 
                     Real w1 = rbA.InverseMass;
@@ -1378,7 +1448,10 @@ namespace Velox {
                     return;
                 }
 
-                if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
+                if (pRb.IsSleeping) {
+                    outContacts.PushBack({polyID, chainID, n, penetration, {contactPt}, 0.0f});
+                    return;
+                }
 
                 // Positional correction: push body out along normal (velocity is derived by XPBD)
                 pTrans.Position += n * penetration;
@@ -1471,7 +1544,7 @@ namespace Velox {
                 Vec2 n = mtvAxis; // Points B -> A
                 Real penetration = minOverlap;
 
-                std::array<Vec2, 4> contactPoints{};
+                std::array<Vec2, 2> contactPoints{};
                 uint8_t count = ClipPolygonManifold(vertsA.Data(), vertsA.Size(), vertsB.Data(), vertsB.Size(), n, contactPoints);
                 if (count == 0) {
                     Real minProj = 1e30f;
@@ -1489,9 +1562,11 @@ namespace Velox {
                     return;
                 }
 
-                // Wake up bodies on contact
-                if (!rbA_ref.IsStatic && rbA_ref.IsSleeping) { rbA_ref.IsSleeping = false; rbA_ref.SleepTimer = 0.0f; }
-                if (!rbB_ref.IsStatic && rbB_ref.IsSleeping) { rbB_ref.IsSleeping = false; rbB_ref.SleepTimer = 0.0f; }
+                // Only wake sleeping body when hit by an awake dynamic body
+                if (wakeOrSkipInactive(rbA_ref, rbB_ref)) {
+                    outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, 0.0f));
+                    return;
+                }
 
                 Real w1 = rbA_ref.InverseMass;
                 Real w2 = rbB_ref.InverseMass;
@@ -1544,9 +1619,11 @@ namespace Velox {
                             return;
                         }
 
-                        // Wake up bodies on contact
-                        if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                        if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
+                        // Only wake sleeping body when hit by an awake dynamic body
+                        if (wakeOrSkipInactive(cRb, pRb)) {
+                            outContacts.PushBack({circleID, polyID, n, penetration, {closestPoint}, 0.0f});
+                            return;
+                        }
 
                         Real w1 = cRb.InverseMass;
                         Real w2 = pRb.InverseMass;
@@ -1632,9 +1709,11 @@ namespace Velox {
                         return;
                     }
 
-                    // Wake up bodies on contact
-                    if (!cRb.IsStatic && cRb.IsSleeping) { cRb.IsSleeping = false; cRb.SleepTimer = 0.0f; }
-                    if (!pRb.IsStatic && pRb.IsSleeping) { pRb.IsSleeping = false; pRb.SleepTimer = 0.0f; }
+                    // Only wake sleeping body when hit by an awake dynamic body
+                    if (wakeOrSkipInactive(cRb, pRb)) {
+                        outContacts.PushBack({circleID, polyID, n, penetration, {circleCenter - n * radius}, 0.0f});
+                        return;
+                    }
 
                     Real w1 = cRb.InverseMass;
                     Real w2 = pRb.InverseMass;
@@ -1745,7 +1824,7 @@ namespace Velox {
         // Resolve overlaps using conflict-free graph color batches via Velox::JobSystem
         // Every color batch has disjoint dynamic entities -> zero data races, deterministic merge.
         m_contactColorOffsets.fill(static_cast<uint32_t>(m_contacts.Size()));
-        constexpr uint32_t PAIR_GRAIN = 32u;
+        constexpr uint32_t PAIR_GRAIN = 128u;
         const bool canParallel = JobSystem::Get().GetThreadCount() > 1;
 
         for (uint32_t c = 0; c < m_numActiveColors; ++c) {
@@ -1817,42 +1896,42 @@ namespace Velox {
             auto& rbA = rbArray->GetData(idA);
             auto& rbB = rbArray->GetData(idB);
 
-            // Anchors in world space
-            Vec2 rA = joint.LocalAnchorA.Rotate(transA.Rotation);
-            Vec2 rB = joint.LocalAnchorB.Rotate(transB.Rotation);
-            
+            // Anchors in world space (skip trig calls when local anchor is at body center)
+            const bool hasAnchorA = (joint.LocalAnchorA.x != 0.0f || joint.LocalAnchorA.y != 0.0f);
+            const bool hasAnchorB = (joint.LocalAnchorB.x != 0.0f || joint.LocalAnchorB.y != 0.0f);
+            Vec2 rA = hasAnchorA ? joint.LocalAnchorA.Rotate(transA.Rotation) : Vec2(0.0f, 0.0f);
+            Vec2 rB = hasAnchorB ? joint.LocalAnchorB.Rotate(transB.Rotation) : Vec2(0.0f, 0.0f);
+
             Vec2 pA = transA.Position + rA;
             Vec2 pB = transB.Position + rB;
 
             Vec2 dir = pA - pB;
-            Real dist = dir.Magnitude();
-            if (dist < 0.0001f) return;
+            Real distSqr = dir.MagnitudeSqr();
+            if (distSqr < 1e-8f) return;
+            Real dist = std::sqrt(distSqr);
 
-            Vec2 n = dir / dist;
+            Vec2 n = dir * (1.0f / dist);
             Real C = dist - joint.TargetDistance;
 
             Real w1 = rbA.InverseMass;
             Real w2 = rbB.InverseMass;
             Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
             Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
-            
-            Real rAxn = rA.x * n.y - rA.y * n.x;
-            Real rBxn = rB.x * n.y - rB.y * n.x;
-            Real w1_rot = invIA * rAxn * rAxn;
-            Real w2_rot = invIB * rBxn * rBxn;
 
-            Real denominator = w1 + w2 + w1_rot + w2_rot + (joint.Compliance / (dt * dt));
+            Real rAxn = hasAnchorA ? (rA.x * n.y - rA.y * n.x) : 0.0f;
+            Real rBxn = hasAnchorB ? (rB.x * n.y - rB.y * n.x) : 0.0f;
+            Real denominator = w1 + w2 + invIA * rAxn * rAxn + invIB * rBxn * rBxn + (joint.Compliance / (dt * dt));
             if (denominator < 0.0001f) return;
 
             Real lambda = -C / denominator;
 
             if (!rbA.IsStatic) {
                 transA.Position += n * (lambda * w1);
-                if (!rbA.FixedRotation) transA.Rotation += lambda * invIA * rAxn;
+                if (hasAnchorA && !rbA.FixedRotation) transA.Rotation += lambda * invIA * rAxn;
             }
             if (!rbB.IsStatic) {
                 transB.Position -= n * (lambda * w2);
-                if (!rbB.FixedRotation) transB.Rotation -= lambda * invIB * rBxn;
+                if (hasAnchorB && !rbB.FixedRotation) transB.Rotation -= lambda * invIB * rBxn;
             }
 
             // --- Joint Motor Solver (Angular Constraint) ---
@@ -1882,7 +1961,7 @@ namespace Velox {
             const uint32_t end = m_jointColorOffsets[c + 1];
             const uint32_t count = end - begin;
             if (count == 0) continue;
-            JobSystem::Get().ParallelFor(count, 64u, [&](uint32_t s, uint32_t e, uint32_t) {
+            JobSystem::Get().ParallelFor(count, 256u, [&](uint32_t s, uint32_t e, uint32_t) {
                 for (uint32_t idx = s; idx < e; ++idx) {
                     solveOneJoint(m_coloredJoints[begin + idx]);
                 }
@@ -1916,7 +1995,65 @@ namespace Velox {
             auto& rbA = m_entityManager->GetComponent<RigidBodyComponent>(idA);
             auto& rbB = m_entityManager->GetComponent<RigidBodyComponent>(idB);
 
-            // Positional error with full rotational lever terms (rA x n, rB x n)
+            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
+            Real invDt = (dt > 1e-6f) ? (1.0f / dt) : 0.0f;
+
+            // 1. Angular Motor first (uses current substep derived angular velocity to prevent overspeed)
+            if (joint.EnableMotor) {
+                Real sumInvI = invIA + invIB;
+                if (sumInvI > 0.0001f) {
+                    Real w1_ang = 0.0f, w2_ang = 0.0f;
+                    if (!rbA.IsStatic && m_entityManager->HasComponent<MovementComponent>(idA)) {
+                        Real dA = transA.Rotation - m_entityManager->GetComponent<MovementComponent>(idA).PrevRotation;
+                        while (dA > 3.14159265f) dA -= TWO_PI;
+                        while (dA < -3.14159265f) dA += TWO_PI;
+                        w1_ang = dA * invDt;
+                    }
+                    if (!rbB.IsStatic && m_entityManager->HasComponent<MovementComponent>(idB)) {
+                        Real dB = transB.Rotation - m_entityManager->GetComponent<MovementComponent>(idB).PrevRotation;
+                        while (dB > 3.14159265f) dB -= TWO_PI;
+                        while (dB < -3.14159265f) dB += TWO_PI;
+                        w2_ang = dB * invDt;
+                    }
+                    Real currentSpeed = w2_ang - w1_ang;
+                    Real speedDelta = joint.MotorSpeed - currentSpeed;
+
+                    Real impulse = speedDelta / sumInvI;
+                    if (joint.MaxMotorTorque > 0.0f) {
+                        Real maxImp = joint.MaxMotorTorque * dt;
+                        impulse = std::max(-maxImp, std::min(impulse, maxImp));
+                    }
+
+                    if (!rbB.IsStatic && !rbB.FixedRotation) {
+                        transB.Rotation += impulse * invIB * dt;
+                    }
+                    if (!rbA.IsStatic && !rbA.FixedRotation) {
+                        transA.Rotation -= impulse * invIA * dt;
+                    }
+                }
+            }
+
+            // 2. Angular limits
+            if (joint.LimitsEnabled) {
+                Real diffAngle = transB.Rotation - transA.Rotation;
+                while (diffAngle < -3.14159265f) diffAngle += TWO_PI;
+                while (diffAngle >  3.14159265f) diffAngle -= TWO_PI;
+
+                Real targetAngle = std::max(joint.LowerAngle, std::min(diffAngle, joint.UpperAngle));
+                Real C_angle = diffAngle - targetAngle;
+
+                if (std::abs(C_angle) > 0.001f) {
+                    Real denominator = invIA + invIB;
+                    if (denominator > 0.0001f) {
+                        Real lambda = -C_angle / denominator;
+                        if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda * invIA;
+                        if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda * invIB;
+                    }
+                }
+            }
+
+            // 3. Positional anchor constraint last (so motor/limit rotations never leave anchor drift)
             Vec2 rA = joint.LocalAnchorA.Rotate(transA.Rotation);
             Vec2 rB = joint.LocalAnchorB.Rotate(transB.Rotation);
 
@@ -1925,8 +2062,6 @@ namespace Velox {
 
             Vec2 C = pA - pB;
             Real dist = C.Magnitude();
-            Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
-            Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
 
             if (dist > 0.0001f) {
                 Vec2 n = C * (1.0f / dist);
@@ -1944,54 +2079,6 @@ namespace Velox {
                     if (!rbB.IsStatic) {
                         transB.Position -= n * (lambda * w2);
                         if (!rbB.FixedRotation) transB.Rotation -= lambda * invIB * rBxn;
-                    }
-                }
-            }
-
-            // Angular limits
-            if (joint.LimitsEnabled) {
-                Real diffAngle = transB.Rotation - transA.Rotation;
-                while (diffAngle < -3.14159265f) diffAngle += 2.0f * 3.14159265f;
-                while (diffAngle >  3.14159265f) diffAngle -= 2.0f * 3.14159265f;
-
-                Real targetAngle = std::max(joint.LowerAngle, std::min(diffAngle, joint.UpperAngle));
-                Real C_angle = diffAngle - targetAngle;
-
-                if (std::abs(C_angle) > 0.001f) {
-                    Real denominator = invIA + invIB;
-                    if (denominator > 0.0001f) {
-                        Real lambda = -C_angle / denominator;
-                        if (!rbA.IsStatic && !rbA.FixedRotation) transA.Rotation -= lambda * invIA;
-                        if (!rbB.IsStatic && !rbB.FixedRotation) transB.Rotation += lambda * invIB;
-                    }
-                }
-            }
-
-            // Angular Motor (inertia-weighted & clamped by MaxMotorTorque)
-            if (joint.EnableMotor) {
-                Real sumInvI = invIA + invIB;
-                if (sumInvI > 0.0001f) {
-                    Real w1_ang = 0.0f, w2_ang = 0.0f;
-                    if (m_entityManager->HasComponent<MovementComponent>(idA)) {
-                        w1_ang = m_entityManager->GetComponent<MovementComponent>(idA).AngularVelocity;
-                    }
-                    if (m_entityManager->HasComponent<MovementComponent>(idB)) {
-                        w2_ang = m_entityManager->GetComponent<MovementComponent>(idB).AngularVelocity;
-                    }
-                    Real currentSpeed = w2_ang - w1_ang;
-                    Real speedDelta = joint.MotorSpeed - currentSpeed;
-
-                    Real impulse = speedDelta / sumInvI;
-                    if (joint.MaxMotorTorque > 0.0f) {
-                        Real maxImp = joint.MaxMotorTorque * dt;
-                        impulse = std::max(-maxImp, std::min(impulse, maxImp));
-                    }
-
-                    if (!rbB.IsStatic && !rbB.FixedRotation) {
-                        transB.Rotation += impulse * invIB * dt;
-                    }
-                    if (!rbA.IsStatic && !rbA.FixedRotation) {
-                        transA.Rotation -= impulse * invIA * dt;
                     }
                 }
             }
@@ -2237,11 +2324,10 @@ namespace Velox {
         if (!rbArray || !transArray || !moveArray) return;
 
         const Real invDt = 1.0f / dt;
-        const Real maxVel = 2000.0f;
+        const Real maxVel = 60000.0f; // Anti-NaN safety ceiling without clamping high-speed CCD bullets
         const Real maxAngVel = 50.0f;
 
-        JobSystem::Get().ParallelFor(n, 128u, [&](uint32_t start, uint32_t end, uint32_t) {
-#if VELOX_USE_AVX2
+        JobSystem::Get().ParallelFor(n, 512u, [&](uint32_t start, uint32_t end, uint32_t) {
             const __m256 vInvDt = _mm256_set1_ps(invDt);
             const __m256 vDt = _mm256_set1_ps(dt);
             const __m256 vOne = _mm256_set1_ps(1.0f);
@@ -2320,41 +2406,6 @@ namespace Velox {
                 if (++lane == 8) flushBatch();
             }
             flushBatch();
-#else
-            for (uint32_t i = start; i < end; ++i) {
-                EntityID id = entities[i];
-                if (!transArray->HasData(id) || !moveArray->HasData(id)) continue;
-                
-                auto& rb = rbArray->GetData(id);
-                if (rb.IsStatic || rb.IsSleeping) continue;
-                
-                auto& trans = transArray->GetData(id);
-                auto& move = moveArray->GetData(id);
-                Vec2 derivedVel = (trans.Position - move.PrevPosition) * invDt;
-                Real derivedAngVel = 0.0f;
-                if (rb.FixedRotation) {
-                    trans.Rotation = move.PrevRotation;
-                    move.AngularVelocity = 0.0f;
-                } else {
-                    Real dTheta = trans.Rotation - move.PrevRotation;
-                    while (dTheta > 3.14159265f) dTheta -= 2.0f * 3.14159265f;
-                    while (dTheta < -3.14159265f) dTheta += 2.0f * 3.14159265f;
-                    derivedAngVel = dTheta * invDt;
-                }
-
-                Real velMagSqr = derivedVel.MagnitudeSqr();
-                if (velMagSqr > maxVel * maxVel) {
-                    derivedVel = derivedVel * (maxVel / std::sqrt(velMagSqr));
-                }
-                derivedAngVel = std::max(-maxAngVel, std::min(derivedAngVel, maxAngVel));
-
-                derivedVel = derivedVel * (1.0f / (1.0f + move.LinearDamping * dt));
-                derivedAngVel = derivedAngVel * (1.0f / (1.0f + move.AngularDamping * dt));
-
-                move.Velocity = derivedVel;
-                move.AngularVelocity = derivedAngVel;
-            }
-#endif
         });
     }
 
@@ -2386,6 +2437,8 @@ namespace Velox {
             auto& rbB = rbArray->GetData(idB);
             auto& transB = transArray->GetData(idB);
 
+            if ((rbA.IsStatic || rbA.IsSleeping) && (rbB.IsStatic || rbB.IsSleeping)) return;
+
             bool hasMoveA = moveArray && moveArray->HasData(idA);
             bool hasMoveB = moveArray && moveArray->HasData(idB);
             if (!hasMoveA && !hasMoveB) return;
@@ -2398,17 +2451,12 @@ namespace Velox {
             Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
             Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
 
-            Real e = 0.5f; // Default restitution
-            Real staticFriction = 0.5f;
-            Real dynamicFriction = 0.3f;
-
-            if (matArray && matArray->HasData(idA) && matArray->HasData(idB)) {
-                auto& matA = matArray->GetData(idA);
-                auto& matB = matArray->GetData(idB);
-                e = std::min(matA.Restitution, matB.Restitution);
-                staticFriction = std::sqrt(matA.StaticFriction * matB.StaticFriction);
-                dynamicFriction = std::sqrt(matA.DynamicFriction * matB.DynamicFriction);
-            }
+            static constexpr PhysicalMaterialComponent kDefaultMaterial{};
+            const auto& matA = (matArray && matArray->HasData(idA)) ? matArray->GetData(idA) : kDefaultMaterial;
+            const auto& matB = (matArray && matArray->HasData(idB)) ? matArray->GetData(idB) : kDefaultMaterial;
+            Real e = std::min(matA.Restitution, matB.Restitution);
+            Real staticFriction = std::sqrt(matA.StaticFriction * matB.StaticFriction);
+            Real dynamicFriction = std::sqrt(matA.DynamicFriction * matB.DynamicFriction);
 
             Real numPts = (Real)contact.contactCount;
             if (numPts == 0) return;
@@ -2526,7 +2574,7 @@ namespace Velox {
             const uint32_t end = m_contactColorOffsets[c + 1];
             const uint32_t count = end - begin;
             if (count == 0) continue;
-            JobSystem::Get().ParallelFor(count, 64u, [&](uint32_t s, uint32_t e, uint32_t) {
+            JobSystem::Get().ParallelFor(count, 128u, [&](uint32_t s, uint32_t e, uint32_t) {
                 for (uint32_t idx = s; idx < e; ++idx) {
                     resolveOneContact(begin + idx);
                 }
@@ -2652,7 +2700,7 @@ namespace Velox {
 
         const size_t maxId = m_entityManager->GetMaxEntityID();
         if (m_queryStamps.Size() < maxId) {
-            m_queryStamps.Resize(maxId + 256);
+            m_queryStamps.Resize(maxId);
         }
         uint32_t token = ++m_queryToken;
         if (token == 0) {
@@ -3118,11 +3166,13 @@ namespace Velox {
 
     void PhysicsSystem::WakeTouching(EntityID id) {
         WakeBody(id);
-        for (const auto& kv : m_persistentContacts) {
-            if (kv.first.idA == id) {
-                WakeBody(kv.first.idB);
-            } else if (kv.first.idB == id) {
-                WakeBody(kv.first.idA);
+        for (size_t i = 0; i < m_persistentContacts.Size(); ++i) {
+            EntityID a = m_persistentContacts[i].IdA();
+            EntityID b = m_persistentContacts[i].IdB();
+            if (a == id) {
+                WakeBody(b);
+            } else if (b == id) {
+                WakeBody(a);
             }
         }
     }

@@ -43,10 +43,10 @@
 - `ForceField3DComponent`: Point attraction/repulsion, vortex tangential fields, linear drag.
 
 ### 3.2 Dynamic AABB Tree (`src/physics3d/DynamicTree3D.h`)
-- Flat `PodVector` node pool eliminating memory fragmentation.
+- Flat `PodVector` node pool (initial capacity `128`, grows on demand) eliminating memory fragmentation.
 - Surface Area Heuristic (SAH) metric for optimal tree balancing:
   $$\text{Cost} = \text{SA}(A \cup B) + \text{SA}(A) + \text{SA}(B)$$
-- Fat AABB predictive margins to prevent broadphase rebuild thrashing on small displacements.
+- **Once-Per-Frame Awake-Only Broadphase**: Updates velocity-swept fat AABBs (`0.05 m` margin) once per frame, skips static and sleeping bodies as BVH query initiators, and uses `|R|·h` oriented box bounds.
 
 ---
 
@@ -77,21 +77,23 @@
 
 ## 5. Sub-Stepped XPBD Solver (`src/physics3d/PhysicsSystem3D.h`)
 
-### 5.1 XPBD Contact Resolution
-For each sub-step $\Delta t = \Delta t_{\text{frame}} / N_{\text{substeps}}$:
-1. **Predict State**:
-   $$x^* = x + v \, \Delta t + \frac{1}{2} g \, \Delta t^2$$
-   $$q^* = \text{Normalize}\left(q + \frac{\Delta t}{2} \omega \otimes q\right)$$
-2. **Solve Position & Manifold Constraints**:
+### 5.1 Frame-Local Cache & XPBD Contact Resolution
+At the start of each frame, `PhysicsSystem3D` builds a flat `BodySolveSlot` pointer cache + `m_awakeSlots` index list (zero ECS lookups inside the 4-substep loop) and gathers candidate broadphase pairs once.
+
+For each sub-step $\Delta t = \Delta t_{\text{frame}} / N_{\text{substeps}}$ (default `SubSteps = 4`):
+1. **Predict State** (awake bodies only, skipping `TransformInertiaInv` for isotropic spheres and non-rotating bodies):
+   $$x^* = x + v \, \Delta t, \qquad q^* = \text{Normalize}\left(q + \frac{\Delta t}{2} \omega \otimes q\right)$$
+2. **Narrowphase**: Full pass on `sub == 0` (inline Sphere-Sphere fast-path + analytical SAT/GJK); substeps `1..3` reuse active manifolds for slow/resting contacts while refreshing fast-spinning boxes and fast/close pairs (`m_fastPairs`).
+3. **Solve Position & Manifold Constraints** (simultaneous multi-point solve with exact linear+angular spectral normalization and symmetric Gauss-Seidel sweep):
    For contact separation constraint $C(x_A, x_B) = (p_B - p_A) \cdot n \ge 0$:
-   $$\Delta \lambda_n = \frac{-C(x_A, x_B) - \tilde{\alpha} \lambda_n}{w_A + w_B + (r_A \times n)^T I_A^{-1} (r_A \times n) + (r_B \times n)^T I_B^{-1} (r_B \times n) + \tilde{\alpha}}$$
-   where $\tilde{\alpha} = \frac{\alpha}{\Delta t^2}$ is compliance.
-3. **Solve Coulomb Friction Cone**:
-   $$\Delta x_t = (p_B - p_A) - ((p_B - p_A) \cdot n) n$$
-   $$|\Delta \lambda_t| \le \mu_s \, \lambda_n$$
-4. **Update Velocities & Restitution**:
-   $$v = \frac{x^* - x_{prev}}{\Delta t}, \quad \omega = \text{QuatToAngularVel}(q_{prev}, q^*, \Delta t)$$
-   Restitution impulse gated by velocity threshold to eliminate infinite micro-bouncing.
+   $$\Delta \lambda_n = \frac{-C(x_A, x_B)}{w_A + w_B + (r_A \times n)^T I_A^{-1} (r_A \times n) + (r_B \times n)^T I_B^{-1} (r_B \times n)}$$
+4. **Müller et al. (2020) Static / Dynamic Friction Separation**:
+   Position-level static friction is applied only while strictly inside the static cone ($|\Delta \lambda_t| < \mu_s \, \lambda_n$); sliding contacts are governed by velocity-level Coulomb dynamic friction ($\mu_d$).
+5. **Cancellation-Free Velocity Derivation & Restitution**:
+   $$v = v_{\text{pred}} + \frac{x - x_{\text{pred}}}{\Delta t}, \quad \omega = \text{QuatToAngularVel}(q_{\text{prev}}, q, \Delta t)$$
+   Restitution impulse is gated by pre-solve impact velocity to prevent micro-bounce jitter.
+6. **Signed-Volume Pneumatic Soft Bodies (`PressureVolume3DComponent`)**:
+   Enforces closed-mesh signed volume $V = \frac{1}{6}\sum (p_0 \times p_1)\cdot p_2 = V_0 \cdot \text{PressureRatio}$ via XPBD compliance.
 
 ---
 
@@ -116,16 +118,21 @@ void Velox3D_Step(VeloxWorld3D* world, float dt);
 // Entity Creation & Components
 VeloxEntityID Velox3D_CreateEntity(VeloxWorld3D* world);
 void Velox3D_DestroyEntity(VeloxWorld3D* world, VeloxEntityID entity);
-void Velox3D_AddTransform(VeloxWorld3D* world, VeloxEntityID entity, float x, float y, float z, float qx, float qy, float qz, float qw);
-void Velox3D_GetTransform(VeloxWorld3D* world, VeloxEntityID entity, float* x, float* y, float* z, float* qx, float* qy, float* qz, float* qw);
+void Velox3D_AddTransform(VeloxWorld3D* world, VeloxEntityID entity, float x, float y, float z, float qw, float qx, float qy, float qz);
+void Velox3D_GetTransform(VeloxWorld3D* world, VeloxEntityID entity, float* x, float* y, float* z, float* qw, float* qx, float* qy, float* qz);
+void Velox3D_AddMovement(VeloxWorld3D* world, VeloxEntityID entity);
+void Velox3D_SetDamping(VeloxWorld3D* world, VeloxEntityID entity, float linearDamping, float angularDamping);
 void Velox3D_AddRigidBody(VeloxWorld3D* world, VeloxEntityID entity, float mass, bool isStatic);
 void Velox3D_AddBoxCollider(VeloxWorld3D* world, VeloxEntityID entity, float hx, float hy, float hz);
 void Velox3D_AddSphereCollider(VeloxWorld3D* world, VeloxEntityID entity, float radius);
 void Velox3D_AddCapsuleCollider(VeloxWorld3D* world, VeloxEntityID entity, float radius, float halfHeight);
+void Velox3D_AddPlaneCollider(VeloxWorld3D* world, VeloxEntityID entity, float nx, float ny, float nz, float distance);
 
-// Joints & Constraints
-void Velox3D_AddBallSocketJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz);
-void Velox3D_AddHingeJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz, float axisX, float axisY, float axisZ);
+// Joints & Soft-Body Constraints
+VeloxEntityID Velox3D_AddDistanceJoint(VeloxWorld3D* world, VeloxEntityID bodyA, VeloxEntityID bodyB, float targetDist, float compliance);
+VeloxEntityID Velox3D_AddBallSocketJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz);
+VeloxEntityID Velox3D_AddHingeJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz, float axisAx, float axisAy, float axisAz, float axisBx, float axisBy, float axisBz);
+VeloxEntityID Velox3D_AddPressureConstraint(VeloxWorld3D* world, const VeloxEntityID* nodes, int nodeCount, const int* triIndices, int indexCount, float pressureRatio, float compliance);
 
 // Raycasting Queries
 bool Velox3D_Raycast(VeloxWorld3D* world, float ox, float oy, float oz, float dx, float dy, float dz, float maxDist, VeloxEntityID* outEntity, float* outHitX, float* outHitY, float* outHitZ, float* outNormX, float* outNormY, float* outNormZ, float* outDist);
