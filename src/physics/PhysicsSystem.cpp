@@ -1381,13 +1381,35 @@ namespace Velox {
                     Real w2 = rbB.InverseMass;
                     if (w1 + w2 == 0.0f) return;
 
-                    Real lambda = penetration / (w1 + w2);
+                    Real invIA = rbA.FixedRotation ? 0.0f : rbA.InverseInertia;
+                    Real invIB = rbB.FixedRotation ? 0.0f : rbB.InverseInertia;
+
+                    // Apply XPBD positional + angular correction at contact reference point
+                    // so tilted boxes receive restoring/tipping torque instead of balancing on a corner.
+                    Vec2 contactRef = contactPoints[0];
+                    if (count == 2) {
+                        contactRef = (contactPoints[0] + contactPoints[1]) * 0.5f;
+                    }
+                    Vec2 rA = contactRef - transA.Position;
+                    Vec2 rB = contactRef - transB.Position;
+                    Real rAxn = rA.x * n.y - rA.y * n.x;
+                    Real rBxn = rB.x * n.y - rB.y * n.x;
+                    Real wTotal = w1 + w2 + invIA * rAxn * rAxn + invIB * rBxn * rBxn;
+                    if (wTotal <= 1e-8f) return;
+
+                    Real lambda = penetration / wTotal;
                     Vec2 correction = n * lambda;
                     
-                    if (!rbA.IsStatic) transA.Position += correction * w1;
-                    if (!rbB.IsStatic) transB.Position -= correction * w2;
+                    if (!rbA.IsStatic) {
+                        transA.Position += correction * w1;
+                        if (!rbA.FixedRotation) transA.Rotation += invIA * rAxn * lambda;
+                    }
+                    if (!rbB.IsStatic) {
+                        transB.Position -= correction * w2;
+                        if (!rbB.FixedRotation) transB.Rotation -= invIB * rBxn * lambda;
+                    }
 
-                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / (w1 + w2)) : lambda;
+                    Real contactLambda = (rawPen > 0.0f) ? (rawPen / wTotal) : lambda;
                     outContacts.PushBack(ContactInfo(idA, idB, n, rawPen, contactPoints, count, contactLambda));
                 }
             };
@@ -1572,10 +1594,33 @@ namespace Velox {
                 Real w2 = rbB_ref.InverseMass;
                 if (w1 + w2 == 0.0f) return;
 
-                Real lambda = penetration / (w1 + w2);
+                Real invIA = rbA_ref.FixedRotation ? 0.0f : rbA_ref.InverseInertia;
+                Real invIB = rbB_ref.FixedRotation ? 0.0f : rbB_ref.InverseInertia;
+
+                // Apply XPBD positional + angular correction using the contact point(s).
+                // For a 2-point flat manifold this keeps the box level while still applying
+                // restoring torque when tilted on a corner.
+                Vec2 contactRef = contactPoints[0];
+                if (count == 2) {
+                    contactRef = (contactPoints[0] + contactPoints[1]) * 0.5f;
+                }
+                Vec2 rA = contactRef - transA_ref.Position;
+                Vec2 rB = contactRef - transB_ref.Position;
+                Real rAxn = rA.x * n.y - rA.y * n.x;
+                Real rBxn = rB.x * n.y - rB.y * n.x;
+                Real wTotal = w1 + w2 + invIA * rAxn * rAxn + invIB * rBxn * rBxn;
+                if (wTotal <= 1e-8f) return;
+
+                Real lambda = penetration / wTotal;
                 Vec2 correction = n * lambda;
-                if (!rbA_ref.IsStatic) transA_ref.Position += correction * w1;
-                if (!rbB_ref.IsStatic) transB_ref.Position -= correction * w2;
+                if (!rbA_ref.IsStatic) {
+                    transA_ref.Position += correction * w1;
+                    if (!rbA_ref.FixedRotation) transA_ref.Rotation += invIA * rAxn * lambda;
+                }
+                if (!rbB_ref.IsStatic) {
+                    transB_ref.Position -= correction * w2;
+                    if (!rbB_ref.FixedRotation) transB_ref.Rotation -= invIB * rBxn * lambda;
+                }
 
                 outContacts.PushBack(ContactInfo(idA, idB, n, penetration, contactPoints, count, lambda));
             };
@@ -2546,15 +2591,13 @@ namespace Velox {
                         if (!rbA.IsStatic && moveA) {
                             moveA->Velocity += frictionImpulse * w1;
                             if (!rbA.FixedRotation) {
-                                Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveA->Velocity.y) < 5.0f) ? 0.0f : 1.0f;
-                                moveA->AngularVelocity += invIA * (rA.x * frictionImpulse.y - rA.y * frictionImpulse.x) * angularFrictionArm;
+                                moveA->AngularVelocity += invIA * (rA.x * frictionImpulse.y - rA.y * frictionImpulse.x);
                             }
                         }
                         if (!rbB.IsStatic && moveB) {
                             moveB->Velocity -= frictionImpulse * w2;
                             if (!rbB.FixedRotation) {
-                                Real angularFrictionArm = (std::abs(contact.normal.y) > 0.95f && std::abs(moveB->Velocity.y) < 5.0f) ? 0.0f : 1.0f;
-                                moveB->AngularVelocity -= invIB * (rB.x * frictionImpulse.y - rB.y * frictionImpulse.x) * angularFrictionArm;
+                                moveB->AngularVelocity -= invIB * (rB.x * frictionImpulse.y - rB.y * frictionImpulse.x);
                             }
                         }
                     }
