@@ -11,11 +11,21 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-enable_testing()
-
 # Options
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(VELOX_IS_TOP_LEVEL ON)
+else()
+    set(VELOX_IS_TOP_LEVEL OFF)
+endif()
+
 option(VELOX_SIMD "Enable SIMD math optimizations" ON)
+option(VELOX_BUILD_TESTS "Build Velox tests and benchmark executables" ${VELOX_IS_TOP_LEVEL})
 option(VELOX_BUILD_VISUALIZER "Build the optional raylib visualizer" OFF)
+option(VELOX_INSTALL "Generate CMake install and package targets" ${VELOX_IS_TOP_LEVEL})
+
+if(VELOX_BUILD_TESTS)
+    enable_testing()
+endif()
 
 # Allow older third-party dependencies (e.g. bullet3 3.25) to configure on CMake 4.x+
 # while remaining a harmless no-op on CMake 3.x.
@@ -29,8 +39,9 @@ if(VELOX_BUILD_VISUALIZER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/visualizer/CMa
     add_subdirectory(visualizer)
 endif()
 
-# Tests & Benchmarks
-set(TEST_FILES
+if(VELOX_BUILD_TESTS)
+    # Tests & Benchmarks
+    set(TEST_FILES
     test_math
     test_math3d
     test_primitives3d
@@ -203,7 +214,75 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_accuracy_vs_3d_engines.cpp")
         ${bullet3_SOURCE_DIR}/src
         ${box3d_SOURCE_DIR}/include
     )
-    add_test(NAME test_accuracy_vs_3d_engines COMMAND test_accuracy_vs_3d_engines)
+        add_test(NAME test_accuracy_vs_3d_engines COMMAND test_accuracy_vs_3d_engines)
+    endif()
+endif()
+
+# Install & Packaging
+if(VELOX_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS Velox
+        EXPORT VeloxTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/velox
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+
+    install(FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
+        ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}
+    )
+
+    install(EXPORT VeloxTargets
+        FILE VeloxTargets.cmake
+        NAMESPACE Velox::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Velox
+    )
+
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VeloxConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/VeloxConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Velox
+    )
+
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/VeloxConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/VeloxConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/VeloxConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Velox
+    )
+endif()
+
+if(VELOX_IS_TOP_LEVEL AND VELOX_INSTALL)
+    set(CPACK_PACKAGE_NAME "Velox")
+    set(CPACK_PACKAGE_VENDOR "Velox")
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "High-performance 2D & 3D XPBD physics engine")
+    set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+    set(CPACK_PACKAGE_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+    set(CPACK_PACKAGE_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+    set(CPACK_PACKAGE_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+    set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+    set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+
+    if(WIN32)
+        set(CPACK_GENERATOR "ZIP")
+    else()
+        set(CPACK_GENERATOR "TGZ")
+    endif()
+
+    include(CPack)
 endif()
 
 
