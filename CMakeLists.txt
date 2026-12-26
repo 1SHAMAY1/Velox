@@ -73,6 +73,12 @@ endif()
 
 include(FetchContent)
 
+# Allow older third-party dependencies (e.g. bullet3 3.25) to configure on CMake 4.x+
+# while remaining a harmless no-op on CMake 3.x.
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
+
 # Upstream Native Box2D
 FetchContent_Declare(
     box2d
