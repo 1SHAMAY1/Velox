@@ -1,10 +1,12 @@
-# 🏛️ Velox Architecture & Design
+# Velox Architecture & Design (2D)
 
 Velox is designed around two primary principles: **Data-Oriented ECS** for maximum cache efficiency, and **Extended Position Based Dynamics (XPBD)** for unconditional numerical stability.
 
+> This document covers the **2D physics engine (`Velox 2D`)**. For the 3D architecture (`DynamicTree3D`, GJK/EPA, 15-axis SAT manifolds, 3D XPBD solver, and `JointSolver3D`), see [ARCHITECTURE_3D.md](ARCHITECTURE_3D.md).
+
 ---
 
-## 🧩 ECS Foundation
+## ECS Foundation
 
 Velox cleanly decouples state (components) from simulation logic (systems):
 
@@ -19,7 +21,7 @@ Velox cleanly decouples state (components) from simulation logic (systems):
 
 ---
 
-## ⚡ XPBD Simulation Pipeline
+## XPBD Simulation Pipeline
 
 Broadphase and conflict-free graph coloring run **once per frame**, followed by **4 sub-steps per frame** (default):
 
@@ -62,7 +64,7 @@ Broadphase and conflict-free graph coloring run **once per frame**, followed by 
 
 ---
 
-## 🔍 Collision Detection Pipeline
+## Collision Detection Pipeline
 
 ### Broadphase & Raycasting
 - **Compact CSR `FlatSpatialHash` (`src/physics/FlatSpatialHash.h`):** Single unified 2-pass counting-sort CSR spatial hash grid (`tableSize = 1024`, `cellSize = 32.0f`) with power-of-two bitmask hashing, zero cell-overflow drops, exact AABB pre-filtering, and 2D Amanatides–Woo DDA grid raycasts.
@@ -80,14 +82,14 @@ Broadphase and conflict-free graph coloring run **once per frame**, followed by 
 
 ---
 
-## 🛡️ Continuous Collision Detection (CCD)
+## Continuous Collision Detection (CCD)
 
 - Swept-volume TOI (Time of Impact) calculation for fast-moving dynamic colliders.
 - Prevents tunneling through thin walls and dynamic barriers under high velocities.
 
 ---
 
-## 💤 Rigid Body Sleeping & Islands
+## Rigid Body Sleeping & Islands
 
 - Automatically puts settled bodies to sleep after inactivity thresholds.
 - Sleeping bodies are bypassed in solver loops, dramatically reducing CPU cycles.

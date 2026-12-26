@@ -10,17 +10,26 @@ file(GLOB_RECURSE VELOX_SOURCES
 )
 
 add_library(Velox STATIC ${VELOX_SOURCES})
+add_library(Velox::Velox ALIAS Velox)
+
+find_package(Threads REQUIRED)
+target_link_libraries(Velox PUBLIC Threads::Threads)
 
 # Include directories
-target_include_directories(Velox PUBLIC 
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../include
-    ${CMAKE_CURRENT_SOURCE_DIR}/core
-    ${CMAKE_CURRENT_SOURCE_DIR}/math
-    ${CMAKE_CURRENT_SOURCE_DIR}/physics
-    ${CMAKE_CURRENT_SOURCE_DIR}/physics3d
-    ${CMAKE_CURRENT_SOURCE_DIR}/api
+target_include_directories(Velox
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/math
+        ${CMAKE_CURRENT_SOURCE_DIR}/physics
+        ${CMAKE_CURRENT_SOURCE_DIR}/physics3d
+        ${CMAKE_CURRENT_SOURCE_DIR}/api
 )
+
+target_compile_features(Velox PRIVATE cxx_std_20)
 
 # Compiler flags & optimizations
 if(MSVC)

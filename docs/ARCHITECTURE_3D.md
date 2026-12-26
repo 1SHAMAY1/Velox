@@ -1,7 +1,7 @@
-# ⚡ Velox 3D Architecture & Technical Specification
+# Velox 3D Architecture & Technical Specification
 
 ## 1. Overview
-**Velox 3D** extends the high-performance 2D data-oriented XPBD architecture of Velox into full 3-dimensional spatial dynamics. Built from first principles in modern C++17, Velox 3D uses SSE/AVX vectorized math primitives, exact 3D solid rotational inertia tensors, a self-balancing Dynamic AABB Tree broadphase, multi-point SAT face clipping manifolds with GJK/EPA fallback, and a sub-stepped XPBD position-orientation solver with gyroscopic torque and Coulomb friction cones.
+**Velox 3D** extends the high-performance 2D data-oriented XPBD architecture of Velox into full 3-dimensional spatial dynamics. Built from first principles in modern C++20, Velox 3D uses SSE-accelerated math primitives, exact 3D solid rotational inertia tensors, a self-balancing Dynamic AABB Tree broadphase, multi-point SAT face clipping manifolds with GJK/EPA fallback, and a sub-stepped XPBD position-orientation solver with Coulomb friction cones.
 
 ---
 
@@ -9,21 +9,21 @@
 
 ### 2.1 SIMD Vector Primitives (`Vec3`, `Mat3`, `Quat`)
 - **`Vec3` (`src/math/Vec3.h`)**:
-  - Aligned to 16-byte boundaries with `__m128` registers when SIMD is enabled.
-  - Implements SIMD dot product, cross product, projection, reflection, and component-wise min/max without branching.
+  - Plain 3-float layout (`Real x, y, z;`, no `alignas(16)`).
+  - Uses SSE (`__m128`) intrinsics for vector arithmetic when `VELOX_SIMD` is enabled, alongside dot product, cross product, projection, reflection, and component-wise operations.
 - **`Mat3` (`src/math/Mat3.h`)**:
-  - 3x3 column-major matrix representation for rotational transformations and spatial inertia tensors.
+  - 3x3 **row-major** matrix representation (`Real m[3][3]`) for rotational transformations and spatial inertia tensors.
   - Includes closed-form analytical solid rotational inertia tensor calculations:
     - **Solid Box** of half-extents $(e_x, e_y, e_z)$ and mass $m$:
       $$I_{xx} = \frac{1}{12} m ( (2e_y)^2 + (2e_z)^2 ), \quad I_{yy} = \frac{1}{12} m ( (2e_x)^2 + (2e_z)^2 ), \quad I_{zz} = \frac{1}{12} m ( (2e_x)^2 + (2e_y)^2 )$$
     - **Solid Sphere** of radius $r$ and mass $m$:
       $$I_{xx} = I_{yy} = I_{zz} = \frac{2}{5} m r^2$$
-    - **Solid Capsule & Cylinder** around the vertical Y-axis.
+    - **Solid Capsule & Cylinder** around the vertical Y-axis (plus `HollowSphereInertia`).
   - Dynamic World Inverse Inertia Transform:
     $$I_{\text{world}}^{-1} = R \, I_{\text{body}}^{-1} \, R^T$$
     where $R = \text{Mat3}(q)$ is the rotation matrix derived from the body orientation quaternion $q$.
 - **`Quat` (`src/math/Quat.h`)**:
-  - Unit quaternion representing spatial 3D orientation: $q = (x, y, z, w)$.
+  - Unit quaternion representing spatial 3D orientation in `(w, x, y, z)` order (`Real w, x, y, z;`).
   - Hamilton product:
     $$q_1 \otimes q_2 = (w_1 v_2 + w_2 v_1 + v_1 \times v_2, \; w_1 w_2 - v_1 \cdot v_2)$$
   - First-order XPBD Angular Integration:
@@ -99,41 +99,60 @@ For each sub-step $\Delta t = \Delta t_{\text{frame}} / N_{\text{substeps}}$ (de
 
 ## 6. 3D Joint Formulation (`src/physics3d/JointSolver3D.h`)
 - **Ball-and-Socket Joint**: Constrains anchor point coincidence $C(x) = (x_A + R_A r_A) - (x_B + R_B r_B) = 0$ (3 DOFs).
-- **Hinge Joint**: Ball-and-socket anchor constraint + aligns rotation axes $n_A \times n_B = 0$ with configurable angular limits.
+- **Hinge Joint**: Ball-and-socket anchor constraint + aligns rotation axes $n_A \times n_B = 0$.
 - **Slider (Prismatic) Joint**: Constrains 2 transverse translational DOFs and 3 rotational DOFs, allowing pure linear movement along the slide axis.
 - **Distance Joint**: Constrains Euclidean separation $\|p_A - p_B\| = L_0$.
 - **Weld Joint**: Full 6-DOF lock between rigid bodies.
 
+> Note: `EnableLimits` and `EnableMotor` fields are declared on `Joint3DComponent` (`src/physics3d/Joints3D.h`), but are not yet enforced in `src/physics3d/JointSolver3D.cpp`.
+
 ---
 
-## 7. Flat C API Specification (`include/velox/Velox3DAPI.h`)
+## 7. Flat C ABI Specification (`include/velox/Velox3DAPI.h`)
 
-```c
+The header uses `extern "C"` linkage with `Velox::EntityID` (include from C++). Full signature list is also in [docs/api_reference.md](api_reference.md).
+
+```cpp
 // World Lifecycle
 VeloxWorld3D* Velox3D_CreateWorld();
 void Velox3D_DestroyWorld(VeloxWorld3D* world);
-void Velox3D_SetGravity(VeloxWorld3D* world, float gx, float gy, float gz);
 void Velox3D_Step(VeloxWorld3D* world, float dt);
+void Velox3D_SetGravity(VeloxWorld3D* world, float gx, float gy, float gz);
+void Velox3D_SetSubSteps(VeloxWorld3D* world, int subSteps);
 
-// Entity Creation & Components
-VeloxEntityID Velox3D_CreateEntity(VeloxWorld3D* world);
-void Velox3D_DestroyEntity(VeloxWorld3D* world, VeloxEntityID entity);
-void Velox3D_AddTransform(VeloxWorld3D* world, VeloxEntityID entity, float x, float y, float z, float qw, float qx, float qy, float qz);
-void Velox3D_GetTransform(VeloxWorld3D* world, VeloxEntityID entity, float* x, float* y, float* z, float* qw, float* qx, float* qy, float* qz);
-void Velox3D_AddMovement(VeloxWorld3D* world, VeloxEntityID entity);
-void Velox3D_SetDamping(VeloxWorld3D* world, VeloxEntityID entity, float linearDamping, float angularDamping);
-void Velox3D_AddRigidBody(VeloxWorld3D* world, VeloxEntityID entity, float mass, bool isStatic);
-void Velox3D_AddBoxCollider(VeloxWorld3D* world, VeloxEntityID entity, float hx, float hy, float hz);
-void Velox3D_AddSphereCollider(VeloxWorld3D* world, VeloxEntityID entity, float radius);
-void Velox3D_AddCapsuleCollider(VeloxWorld3D* world, VeloxEntityID entity, float radius, float halfHeight);
-void Velox3D_AddPlaneCollider(VeloxWorld3D* world, VeloxEntityID entity, float nx, float ny, float nz, float distance);
+// Entity Lifecycle
+Velox::EntityID Velox3D_CreateEntity(VeloxWorld3D* world);
+void Velox3D_DestroyEntity(VeloxWorld3D* world, Velox::EntityID entity);
+
+// Transforms & Motion
+void Velox3D_AddTransform(VeloxWorld3D* world, Velox::EntityID entity, float x, float y, float z, float qw, float qx, float qy, float qz);
+void Velox3D_GetTransform(VeloxWorld3D* world, Velox::EntityID entity, float* x, float* y, float* z, float* qw, float* qx, float* qy, float* qz);
+void Velox3D_SetPosition(VeloxWorld3D* world, Velox::EntityID entity, float x, float y, float z);
+void Velox3D_SetOrientation(VeloxWorld3D* world, Velox::EntityID entity, float qw, float qx, float qy, float qz);
+void Velox3D_AddMovement(VeloxWorld3D* world, Velox::EntityID entity);
+void Velox3D_SetVelocity(VeloxWorld3D* world, Velox::EntityID entity, float vx, float vy, float vz);
+void Velox3D_GetVelocity(VeloxWorld3D* world, Velox::EntityID entity, float* vx, float* vy, float* vz);
+void Velox3D_SetAngularVelocity(VeloxWorld3D* world, Velox::EntityID entity, float wx, float wy, float wz);
+void Velox3D_GetAngularVelocity(VeloxWorld3D* world, Velox::EntityID entity, float* wx, float* wy, float* wz);
+void Velox3D_ApplyForce(VeloxWorld3D* world, Velox::EntityID entity, float fx, float fy, float fz);
+void Velox3D_ApplyTorque(VeloxWorld3D* world, Velox::EntityID entity, float tx, float ty, float tz);
+void Velox3D_SetDamping(VeloxWorld3D* world, Velox::EntityID entity, float linearDamping, float angularDamping);
+
+// Rigid Body, Materials & Colliders
+void Velox3D_AddRigidBody(VeloxWorld3D* world, Velox::EntityID entity, float mass, bool isStatic);
+void Velox3D_AddPhysicalMaterial(VeloxWorld3D* world, Velox::EntityID entity, float staticFriction, float dynamicFriction, float restitution);
+void Velox3D_AddSphereCollider(VeloxWorld3D* world, Velox::EntityID entity, float radius);
+void Velox3D_AddBoxCollider(VeloxWorld3D* world, Velox::EntityID entity, float halfX, float halfY, float halfZ);
+void Velox3D_AddCapsuleCollider(VeloxWorld3D* world, Velox::EntityID entity, float radius, float halfHeight);
+void Velox3D_AddPlaneCollider(VeloxWorld3D* world, Velox::EntityID entity, float nx, float ny, float nz, float distance);
+void Velox3D_SetCollisionGroup(VeloxWorld3D* world, Velox::EntityID entity, int groupId);
 
 // Joints & Soft-Body Constraints
-VeloxEntityID Velox3D_AddDistanceJoint(VeloxWorld3D* world, VeloxEntityID bodyA, VeloxEntityID bodyB, float targetDist, float compliance);
-VeloxEntityID Velox3D_AddBallSocketJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz);
-VeloxEntityID Velox3D_AddHingeJoint(VeloxWorld3D* world, VeloxEntityID entityA, VeloxEntityID entityB, float ax, float ay, float az, float bx, float by, float bz, float axisAx, float axisAy, float axisAz, float axisBx, float axisBy, float axisBz);
-VeloxEntityID Velox3D_AddPressureConstraint(VeloxWorld3D* world, const VeloxEntityID* nodes, int nodeCount, const int* triIndices, int indexCount, float pressureRatio, float compliance);
+Velox::EntityID Velox3D_AddDistanceJoint(VeloxWorld3D* world, Velox::EntityID bodyA, Velox::EntityID bodyB, float targetDist, float compliance);
+Velox::EntityID Velox3D_AddBallSocketJoint(VeloxWorld3D* world, Velox::EntityID bodyA, Velox::EntityID bodyB, float anchorAx, float anchorAy, float anchorAz, float anchorBx, float anchorBy, float anchorBz);
+Velox::EntityID Velox3D_AddHingeJoint(VeloxWorld3D* world, Velox::EntityID bodyA, Velox::EntityID bodyB, float anchorAx, float anchorAy, float anchorAz, float anchorBx, float anchorBy, float anchorBz, float axisAx, float axisAy, float axisAz, float axisBx, float axisBy, float axisBz);
+Velox::EntityID Velox3D_AddPressureConstraint(VeloxWorld3D* world, const Velox::EntityID* nodes, int nodeCount, const int* triIndices, int indexCount, float pressureRatio, float compliance);
 
 // Raycasting Queries
-bool Velox3D_Raycast(VeloxWorld3D* world, float ox, float oy, float oz, float dx, float dy, float dz, float maxDist, VeloxEntityID* outEntity, float* outHitX, float* outHitY, float* outHitZ, float* outNormX, float* outNormY, float* outNormZ, float* outDist);
+bool Velox3D_Raycast(VeloxWorld3D* world, float ox, float oy, float oz, float dx, float dy, float dz, float maxDist, Velox::EntityID* outHitEntity, float* outHitX, float* outHitY, float* outHitZ, float* outNormX, float* outNormY, float* outNormZ, float* outDist);
 ```
