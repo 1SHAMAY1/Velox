@@ -8,9 +8,19 @@
 #include <velox/VeloxAPI.h>
 #include "../core/World.h"
 #include "../physics/Components.h"
+#include <bit>
+#include <cstdint>
 #include <iostream>
 
 using namespace Velox;
+
+namespace {
+    // Volatile integer IEEE-754 exponent check; prevents LLVM from folding it away under -ffast-math / /fp:fast.
+    inline bool IsFiniteFloat(float v) noexcept {
+        volatile uint32_t bits = std::bit_cast<uint32_t>(v);
+        return (bits & 0x7F800000u) != 0x7F800000u;
+    }
+}
 
 extern "C" {
 
@@ -114,7 +124,7 @@ extern "C" {
 
     void Velox_AddRigidBody(VeloxWorld* world, EntityID entity, float mass, bool isStatic) {
         if (!world) return;
-        bool effectivelyStatic = isStatic || mass <= 0.0f || !std::isfinite(mass);
+        bool effectivelyStatic = isStatic || !IsFiniteFloat(mass) || mass <= 0.0f;
         RigidBodyComponent rb;
         rb.Mass = effectivelyStatic ? 0.0f : mass;
         rb.InverseMass = effectivelyStatic ? 0.0f : 1.0f / rb.Mass;

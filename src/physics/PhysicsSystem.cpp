@@ -20,6 +20,7 @@
 #include <cmath>
 #include <algorithm>
 #include <bit>
+#include <cstdint>
 #include <immintrin.h>
 
 namespace Velox {
@@ -29,7 +30,22 @@ namespace Velox {
     constexpr Real SLEEP_ANGULAR_THRESHOLD = 0.15f;   // rad/s
     constexpr Real SLEEP_TIME_THRESHOLD    = 0.5f;    // seconds before sleeping
     constexpr Real SLEEP_ISLAND_ENERGY_THRESHOLD = 0.5f * SLEEP_LINEAR_THRESHOLD * SLEEP_LINEAR_THRESHOLD; // mass-normalized specific KE
+    constexpr Real PI_VAL                  = 3.14159265358979323846f;
     constexpr Real TWO_PI                  = 6.2831853071795864769f;
+    constexpr Real INV_TWO_PI              = 1.0f / TWO_PI;
+
+    // Volatile integer IEEE-754 exponent check; prevents LLVM from folding it away under -ffast-math / /fp:fast.
+    static inline bool IsFiniteFloat(float v) noexcept {
+        volatile uint32_t bits = std::bit_cast<uint32_t>(v);
+        return (bits & 0x7F800000u) != 0x7F800000u;
+    }
+
+    // O(1) angle wrap into [-pi, pi] that returns 0 for non-finite inputs instead of looping forever.
+    static inline Real WrapAngle(Real angle) noexcept {
+        if (!IsFiniteFloat(angle)) return 0.0f;
+        if (angle >= -PI_VAL && angle <= PI_VAL) return angle;
+        return angle - TWO_PI * std::floor((angle + PI_VAL) * INV_TWO_PI);
+    }
 
     PhysicsSystem::PhysicsSystem(std::shared_ptr<EntityManager> entityManager)
         : m_entityManager(entityManager) {
@@ -62,7 +78,7 @@ namespace Velox {
     /// Advances the full simulation by `dt`, snapshotting pre-integration velocities
     /// (needed for restitution) before running the sub-stepped XPBD pipeline.
     void PhysicsSystem::Step(Real dt) {
-        if (dt <= 0.0f || !std::isfinite(dt)) return;
+        if (!IsFiniteFloat(dt) || dt <= 0.0f) return;
 
         // 1. Execute all registered Pre-Step & Force Application behaviors
         const auto& behaviors = PhysicsBehaviorRegistry::Get().GetBehaviors();
@@ -2051,14 +2067,12 @@ namespace Velox {
                     Real w1_ang = 0.0f, w2_ang = 0.0f;
                     if (!rbA.IsStatic && m_entityManager->HasComponent<MovementComponent>(idA)) {
                         Real dA = transA.Rotation - m_entityManager->GetComponent<MovementComponent>(idA).PrevRotation;
-                        while (dA > 3.14159265f) dA -= TWO_PI;
-                        while (dA < -3.14159265f) dA += TWO_PI;
+                        dA = WrapAngle(dA);
                         w1_ang = dA * invDt;
                     }
                     if (!rbB.IsStatic && m_entityManager->HasComponent<MovementComponent>(idB)) {
                         Real dB = transB.Rotation - m_entityManager->GetComponent<MovementComponent>(idB).PrevRotation;
-                        while (dB > 3.14159265f) dB -= TWO_PI;
-                        while (dB < -3.14159265f) dB += TWO_PI;
+                        dB = WrapAngle(dB);
                         w2_ang = dB * invDt;
                     }
                     Real currentSpeed = w2_ang - w1_ang;
@@ -2082,8 +2096,7 @@ namespace Velox {
             // 2. Angular limits
             if (joint.LimitsEnabled) {
                 Real diffAngle = transB.Rotation - transA.Rotation;
-                while (diffAngle < -3.14159265f) diffAngle += TWO_PI;
-                while (diffAngle >  3.14159265f) diffAngle -= TWO_PI;
+                diffAngle = WrapAngle(diffAngle);
 
                 Real targetAngle = std::max(joint.LowerAngle, std::min(diffAngle, joint.UpperAngle));
                 Real C_angle = diffAngle - targetAngle;
@@ -2435,8 +2448,7 @@ namespace Velox {
                     move.AngularVelocity = 0.0f;
                 } else {
                     Real dTheta = trans.Rotation - move.PrevRotation;
-                    while (dTheta > 3.14159265f) dTheta -= 2.0f * 3.14159265f;
-                    while (dTheta < -3.14159265f) dTheta += 2.0f * 3.14159265f;
+                    dTheta = WrapAngle(dTheta);
                     Real derivedAngVel = std::max(-maxAngVel, std::min(dTheta * invDt, maxAngVel));
                     move.AngularVelocity = derivedAngVel * (1.0f / (1.0f + move.AngularDamping * dt));
                 }
@@ -2727,7 +2739,7 @@ namespace Velox {
     /// Casts a ray against colliders (Circle, Box, Polygon, Chain) accelerated by
     /// Compact CSR FlatSpatialHash 2D Amanatides-Woo DDA grid traversal (no brute-force O(N) scan).
     bool PhysicsSystem::Raycast(const Vec2& start, const Vec2& direction, Real maxDistance, Vec2& hitPoint, Vec2& hitNormal, Real& fraction, EntityID& hitEntity) {
-        if (maxDistance <= 0.0f || !std::isfinite(maxDistance)) return false;
+        if (!IsFiniteFloat(maxDistance) || maxDistance <= 0.0f) return false;
         Real dirLen = direction.Magnitude();
         if (dirLen < 1e-6f) return false;
         Vec2 rayDir = direction * (1.0f / dirLen);
