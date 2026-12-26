@@ -15,10 +15,17 @@ enable_testing()
 
 # Options
 option(VELOX_SIMD "Enable SIMD math optimizations" ON)
+option(VELOX_BUILD_VISUALIZER "Build the optional raylib visualizer" OFF)
+
+# Allow older third-party dependencies (e.g. bullet3 3.25) to configure on CMake 4.x+
+# while remaining a harmless no-op on CMake 3.x.
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
 
 # Subdirectories
 add_subdirectory(src)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/visualizer/CMakeLists.txt")
+if(VELOX_BUILD_VISUALIZER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/visualizer/CMakeLists.txt")
     add_subdirectory(visualizer)
 endif()
 
@@ -72,12 +79,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_physics_3d.cpp")
 endif()
 
 include(FetchContent)
-
-# Allow older third-party dependencies (e.g. bullet3 3.25) to configure on CMake 4.x+
-# while remaining a harmless no-op on CMake 3.x.
-if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-endif()
 
 # Upstream Native Box2D
 FetchContent_Declare(
