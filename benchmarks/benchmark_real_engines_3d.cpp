@@ -29,6 +29,8 @@
 #include <chrono>
 #include <iomanip>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <algorithm>
 
 #if defined(_WIN32)
