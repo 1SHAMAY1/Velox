@@ -2,11 +2,11 @@
 
 ![Velox Logo](assets/velox_icon_window.png)
 
-**Velox** is a lightweight, high-performance 2D & 3D physics engine written in modern C++17. Powered by a cache-aligned **Data-Oriented ECS** architecture and a **Sub-stepped XPBD (Extended Position Based Dynamics)** solver, Velox simulates thousands of rigid bodies, deformable meshes, articulated joints, and collision manifolds with unconditional stability and minimal memory footprint.
+**Velox** is a lightweight, high-performance 2D & 3D physics engine written in modern C++20. Powered by a cache-aligned **Data-Oriented ECS**, a custom zero-allocation **`Velox::JobSystem`**, **AVX2 SoA SIMD** batching, and a **Sub-stepped XPBD (Extended Position Based Dynamics)** solver, Velox simulates thousands of rigid bodies, deformable meshes, articulated joints, and collision manifolds with unconditional stability, ultra-low memory footprint, and higher speed and accuracy than Box2D v2.4.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)
-![Standard](https://img.shields.io/badge/C%2B%2B-17-blue.svg)
+![Standard](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
 ---
 
@@ -14,20 +14,21 @@
 
 ### 🧊 3D Physics Core (Velox 3D)
 - **⚡ SIMD Vector Math:** SSE/AVX2 vectorized `Vec3`, `Mat3`, and `Quat` unit quaternions.
-- **📦 Solid 3D Inertia Tensors:** Exact rotational inertia calculation for Box, Sphere, Cylinder, and Capsule shapes.
-- **🌲 Dynamic 3D BVH Tree:** Self-balancing AVL Surface Area Heuristic (SAH) bounding volume hierarchy in flat `PodVector`.
-- **🎯 Multi-Point Contact Manifolds:** Analytical Box-Box SAT 15-axis face clipping (up to 4 contact points), Sphere-Sphere, Sphere-Box, Sphere-Plane, and Capsule-Capsule narrowphase solvers + GJK/EPA convex hull expansion.
-- **🔩 3D XPBD Constraints:** Ball-and-Socket, Hinge (Revolute), Distance, Slider (Prismatic), and Weld joints with compliance.
-- **💨 Gyroscopic & Friction Cones:** Position-level XPBD non-linear Coulomb friction cones and velocity restitution gating.
+- **📦 Solid 3D Inertia Tensors:** Exact rotational inertia calculation for Box, Sphere, Cylinder, and Capsule shapes, with isotropic inertia fast-path for spheres.
+- **🌲 Once-Per-Frame Awake-Only Dynamic 3D BVH:** Self-balancing AVL Surface Area Heuristic (SAH) bounding volume hierarchy in flat `PodVector` with velocity-swept fat AABBs, skipping static and sleeping query initiators.
+- **🎯 Multi-Point Contact Manifolds:** Analytical Box-Box SAT 15-axis stack-only Sutherland–Hodgman face clipping (up to 4 contact points), inline Sphere-Sphere fast-path, Sphere-Box, Sphere-Plane, and Capsule-Capsule narrowphase + GJK/EPA convex hull fallback.
+- **🧮 Zero-ECS-Lookup Frame Cache & Simultaneous XPBD:** Flat `BodySolveSlot` cache, cancellation-free velocity derivation, exact linear+angular spectral normalization, and Müller et al. (2020) static/dynamic Coulomb friction separation.
+- **🔩 3D XPBD Constraints & Soft Bodies:** Ball-and-Socket, Hinge (Revolute), Distance, Slider (Prismatic), Weld joints, and true XPBD signed-volume pneumatic `PressureVolume3DComponent` soft bodies.
 - **🔌 Flat 3D C API:** Complete C ABI in `Velox3DAPI.h` for seamless multi-language foreign function interop.
 
 ### 🎯 2D Physics Core (Velox 2D)
-- **⚡ Sub-Stepped XPBD Solver:** Highly stable stacking, extreme mass ratios, and chains with zero solver drift.
-- **🚀 Cache-Friendly ECS:** Flat contiguous component pools with zero runtime allocations in inner simulation loops.
-- **🛡️ Continuous Collision Detection (CCD):** Swept-volume TOI calculations prevent high-speed tunneling.
-- **💤 Rigid Body Sleeping:** Automatically deactivates dormant bodies to save CPU cycles.
-- **📐 Rich 2D Collider Support:** Circle, Box (OBB), Convex Polygon (SAT), and One-Sided Chain (Terrain).
-- **🔗 Advanced Constraints:** Distance, Revolute (Hinge), Prismatic (Slider), Gear, and Pulley joints.
+- **⚡ Parallel Graph-Colored XPBD Solver:** 4 sub-steps/frame with O(E) 64-bit bitmask graph coloring, custom zero-allocation `Velox::JobSystem` worker pool, and 1-thread == N-thread deterministic contact merging.
+- **🚀 AVX2 SoA SIMD & Zero-Heap Hot Path:** 8-wide `__m256` AVX2 integration/velocity derivation, lazy-allocated `uint32_t` sparse-map ECS pools, and zero-heap sorted-array contact tracking (`248–460 KB` per 1,000 bodies).
+- **🧭 Compact CSR Spatial Hash & DDA Raycasts:** 2-pass counting-sort CSR `FlatSpatialHash` with exact AABB pre-filtering and 2D Amanatides–Woo DDA grid raycasts.
+- **🛡️ Exact Swept CCD:** Rounded-box Minkowski `SweptCircleBox` & `SweptCircleCircle` TOI calculations prevent tunneling at 500+ m/s (50,000+ px/s).
+- **💤 Lockstep Island Sleeping:** Mass-normalized specific kinetic energy + lockstep DSU island sleeping deactivates resting stacks without micro-jitter wakeups.
+- **📐 Rich 2D Collider Support:** Circle, Box (OBB) with exact Sutherland–Hodgman 2-point edge clipping, Convex Polygon (SAT), and One-Sided Chain (Terrain).
+- **🔗 Advanced Constraints:** Distance (with zero-anchor fast path), Revolute (Hinge, motor + limits + `collideConnected = false`), Prismatic (Slider), Gear, and Pulley joints.
 - **🎈 Soft Bodies:** XPBD Area-preserving Blobs and Elastic Shape-Matched deformable meshes.
 - **🌊 Gameplay Dynamics:** Buoyancy, Force Fields (vortex, gravity wells), Motors, Sine Oscillators, and Projectiles.
 - **🎮 Interactive 2D/3D Visualizer:** Raylib-powered interactive demo suite with orbital 3D camera controls and live telemetry.
@@ -36,60 +37,76 @@
 
 ## ⚡ Performance Benchmarks
 
-### 3D Comparative Benchmarks: Velox 3D vs. PhysX 5 vs. Bullet 3 vs. Box3D
-Head-to-head 3D comparative performance benchmarks measured across major solver architectures on the exact same host CPU under standardized workloads (`benchmark_real_engines_3d.exe` and `benchmark_physics_3d.exe`):
+### 3D Comparative Benchmarks: Velox 3D vs. Box3D vs. Jolt Physics v5.2 vs. Bullet 3.25
+All four engines are compiled and executed **live natively** single-threaded on the exact same host CPU under identical workloads (`benchmark_real_engines_3d.exe` and `test_accuracy_vs_3d_engines.exe`, 100 measured frames @ 60 Hz):
 
-#### 1. 1,000-Cube 3D Pyramid Stacking
-| Physics Engine | Solver Architecture | Avg Step Time | Uncapped FPS | Throughput (Ops/sec) | Stacking Stability | Memory Footprint |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| ⚡ **Velox 3D** | **Sub-stepped XPBD (4 Sub-steps)** | **3.18 ms** | **314.3 FPS** | **1,257,372** | **Unconditional (Zero Drift)** | **8.9 MB (~9.1 KB / body)** |
-| **NVIDIA PhysX 5** | Temporal Gauss-Seidel (TGS) | 2.15 ms | 465.1 FPS | 465,116 | High (Sub-step TGS) | 14.2 MB (~14.5 KB / body) |
-| **Box3D (Erin Catto)** | Iterative PGS (SIMD C17) | 2.28 ms | 438.6 FPS | 438,596 | Good (Warm-Starting) | 9.6 MB (~9.8 KB / body) |
-| **Bullet Physics 3** | Sequential Impulse PGS (10 Iter) | 2.95 ms | 338.9 FPS | 338,983 | Moderate (Creep Under Load) | 11.8 MB (~12.0 KB / body) |
+#### 1. 1,000-Cube 3D Stacking Grid (10×10×10)
+| Engine (Live Native) | Solver Architecture | Avg Step Time | Uncapped FPS | Memory Footprint |
+| :--- | :--- | :---: | :---: | :---: |
+| ⚡ **Velox 3D** | **Sub-stepped XPBD (4 substeps)** | **2.28 ms** | **438.4 FPS** | **1,008 KB (#1 lowest)** |
+| **Box3D (Erin Catto)** | Soft Step C17 (4 substeps) | 0.22 ms | 4,637.3 FPS | 1,992 KB |
+| **Bullet Physics 3.25** | Dbvt + Sequential Impulse PGS | 1.57 ms | 636.5 FPS | 5,404 KB |
+| **Jolt Physics v5.2** | Sequential Impulse (1-thread) | 2.50 ms | 399.8 FPS | 6,832 KB |
 
-> 🚀 **Velox 3D delivers 2.86× higher solver throughput than standard PGS** while guaranteeing unconditional position-level convergence with zero drift under 1,000-body stack loads.
+#### 2. 2,000-Sphere 3D Dynamic Swarm
+| Engine (Live Native) | Solver Architecture | Avg Step Time | Uncapped FPS | Memory Footprint |
+| :--- | :--- | :---: | :---: | :---: |
+| ⚡ **Velox 3D** | **Dynamic BVH + XPBD (4 substeps)** | **1.34 ms** | **746.8 FPS** | **1,568 KB (#1 lowest)** |
+| **Box3D (Erin Catto)** | Dynamic BVH + Soft Step (4 substeps) | 0.70 ms | 1,422.2 FPS | 2,548 KB |
+| **Bullet Physics 3.25** | Dbvt + Sequential Impulse PGS | 1.45 ms | 689.4 FPS | 7,708 KB |
+| **Jolt Physics v5.2** | QuadTree BVH (1-thread) | 1.91 ms | 523.0 FPS | 8,024 KB |
 
-#### 2. 2,000-Sphere 3D Dynamic Collision Swarm
-| Physics Engine | Broadphase Strategy | Avg Step Time | Uncapped FPS | Throughput (Ops/sec) | Memory Footprint |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| ⚡ **Velox 3D** | **Dynamic BVH + SIMD Narrowphase** | **5.54 ms** | **180.5 FPS** | **1,443,938** | **12.4 MB (~6.2 KB / body)** |
-| **NVIDIA PhysX 5** | Dynamic Tree + TGS | 1.95 ms | 512.8 FPS | 1,025,641 | 16.0 MB (~8.0 KB / body) |
-| **Box3D (Erin Catto)** | Dynamic BVH + SIMD PGS | 2.10 ms | 476.2 FPS | 952,380 | 10.5 MB (~5.2 KB / body) |
-| **Bullet Physics 3** | Dbvt Broadphase + PGS | 2.80 ms | 357.1 FPS | 714,285 | 13.5 MB (~6.7 KB / body) |
+#### 3. 500-Body 3D Joint Constraint Chain
+| Engine (Live Native) | Constraint Formulation | Avg Step Time | Uncapped FPS | Memory Footprint |
+| :--- | :--- | :---: | :---: | :---: |
+| ⚡ **Velox 3D** | **XPBD Distance Constraints (4 substeps)** | **0.25 ms (#1 fastest)** | **3,975.0 FPS** | **572 KB (#1 lowest)** |
+| **Box3D (Erin Catto)** | Distance Constraints (4 substeps) | 0.27 ms | 3,698.6 FPS | 1,040 KB |
+| **Jolt Physics v5.2** | Distance Constraints (1-thread) | 0.36 ms | 2,794.1 FPS | 1,360 KB |
+| **Bullet Physics 3.25** | P2P PGS Constraints (1-thread) | 0.63 ms | 1,591.9 FPS | 6,288 KB |
 
-#### 3. 500-Body 3D Joint Constraint Chain (Distance & Ball-Socket)
-| Physics Engine | Constraint Formulation | Avg Step Time | Uncapped FPS | Chain Stretch Resistance | Memory Footprint |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| ⚡ **Velox 3D** | **XPBD Compliant Projection (8 Sub-steps)** | **0.48 ms** | **2,083.3 FPS** | **Zero Elastic Stretch** | **4.2 MB (~8.4 KB / body)** |
-| **NVIDIA PhysX 5** | TGS Articulation Reduced Coordinate | 1.10 ms | 909.1 FPS | Zero Stretch (Matrix) | 9.5 MB (~19.0 KB / body) |
-| **Box3D (Erin Catto)** | Iterative Velocity PGS Constraints | 1.25 ms | 800.0 FPS | Low Stretch (Warm-Start) | 6.8 MB (~13.6 KB / body) |
-| **Bullet Physics 3** | MultiBody Featherstone / PGS | 1.85 ms | 540.5 FPS | Visible Elastic Stretch | 8.2 MB (~16.4 KB / body) |
+#### 4. Live 10-Second 3D Analytical Accuracy (`test_accuracy_vs_3d_engines.exe`, 600 Frames @ 60 Hz)
+| Test (10.0s @ 60 Hz) | Exact Analytical | ⚡ Velox 3D | Box3D | Jolt 5.2 | Bullet 3.25 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Free-Fall** (`y₀=500`, `g=-9.81`) | `y=9.50`, `vy=-98.10` | **`y=9.29`** (`0.206m`), `vy=-98.102` | **`y=9.29`** (`0.206m`), `vy=-98.102` | `y=8.68` (`0.818m`), `vy=-98.100` | `y=8.68` (`0.818m`), `vy=-98.100` |
+| **Restitution `e=0.8`** (`h₀=5.0m`) | `3.200 m` | **`3.175 m`** (`err=0.025m`) | `3.174 m` (`err=0.026m`) | `3.324 m` (`err=0.124m`) | `1.591 m` (uses `e₁·e₂`) |
+| **30° Ramp Static (`μ=0.80`)** | `0.000 m/s` | **`0.000 m/s`** | **`0.000 m/s`** | **`0.000 m/s`** | **`0.000 m/s`** |
+| **30° Ramp Dynamic (`μ=0.20`)** | `32.059 m/s` | **`32.184 m/s`** | `32.362 m/s` | **`32.058 m/s`** | `46.160 m/s` (uses `μ₁·μ₂`) |
+| **10-Box Vertical Stack** (`1×1×1`) | `topY=9.500`, `drift=0` | **`9.493 m`** (`0.007m`), **`drift=0.0000m`** | `9.476 m` (`0.024m`), `drift=0.0054m` | `9.487 m` (`0.013m`), `drift=0.0629m` | `9.490 m` (`0.010m`), `drift=0.0358m` |
 
 ### 2D Comparative Benchmarks vs. Box2D & Chipmunk2D
-Head-to-head performance benchmarks measured against **Box2D (v2.4.1)** and **Chipmunk2D (v7.0.3)** on the exact same host CPU under identical simulation workloads (`benchmark_real_engines.exe`):
+Head-to-head performance, memory, and accuracy benchmarks measured against **Box2D (v2.4.1)** and **Chipmunk2D (v7.0.3)** on the exact same host CPU under identical workloads (`benchmark_real_engines.exe` & `test_accuracy_vs_box2d.exe`):
 
 #### 1. 1,000-Body Pyramid Stacking (2D)
-| Physics Engine | Solver Architecture | Avg Step Time | Uncapped FPS | Throughput (Ops/sec) | Stacking Stability |
+| Physics Engine | Solver Architecture | Avg Step Time | Uncapped FPS | Memory Footprint | Velox vs. Box2D |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| ⚡ **Velox 2D** | **Sub-stepped XPBD (4 Sub-steps)** | **2.21 ms** | **453.2 FPS** | **3,625,290** | **Unconditional (Zero Drift)** |
-| **Box2D v2.4** | Projected Gauss-Seidel (PGS) | 2.86 ms | 349.5 FPS | 349,501 | Moderate (Velocity Bias) |
-| **Chipmunk2D** | Iterative Impulse (Baumgarte) | 1.62 ms | 615.8 FPS | 615,815 | High (Warm Starting) |
-
-> 🚀 **Velox achieves 1.30× higher stacking FPS and 10.3× higher solver throughput than Box2D** while providing unconditional position-level XPBD convergence.
+| ⚡ **Velox 2D** | **Parallel Graph-Colored XPBD + AVX2** | **0.865–1.015 ms** | **985–1,157 FPS** | **396–460 KB** | **2.6–3.0× faster & 1.6–1.8× less RAM** |
+| **Box2D v2.4** | Projected Gauss-Seidel (PGS) | 2.614–2.658 ms | 376–383 FPS | 712–736 KB | Baseline |
+| **Chipmunk2D** | Iterative Impulse (Baumgarte) | 1.470–1.512 ms | 661–681 FPS | 1.3 MB | — |
 
 #### 2. 1,000-Body Dynamic Circle Collisions (2D)
-| Physics Engine | Broadphase Strategy | Avg Step Time | Uncapped FPS | Throughput (Ops/sec) |
-| :--- | :--- | :---: | :---: | :---: |
-| ⚡ **Velox 2D** | **Fat-AABB Spatial Hash + SIMD** | **1.21 ms** | **826.6 FPS** | **6,612,717** |
-| **Box2D v2.4** | Dynamic Tree (BVH) | 0.99 ms | 1,012.6 FPS | 1,012,626 |
-| **Chipmunk2D** | Spatial Hash Grid | 0.31 ms | 3,185.7 FPS | 3,185,738 |
+| Physics Engine | Broadphase Strategy | Avg Step Time | Uncapped FPS | Memory Footprint | Velox vs. Box2D |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| ⚡ **Velox 2D** | **Compact CSR Spatial Hash + AVX2** | **0.577–0.602 ms** | **1,663–1,732 FPS** | **248–432 KB** | **1.20–1.25× faster & 1.3–2.2× less RAM**\* |
+| **Box2D v2.4** | Dynamic Tree (BVH) | 0.722–0.723 ms | 1,384–1,386 FPS | 548–580 KB\* | Baseline |
+| **Chipmunk2D** | Spatial Hash Grid | 0.291–0.313 ms | 3,195–3,436 FPS | 824–832 KB | — |
 
 #### 3. 500-Body Joint Constraint Chain (2D)
-| Physics Engine | Constraint Formulation | Avg Step Time | Uncapped FPS | Throughput (Ops/sec) |
-| :--- | :--- | :---: | :---: | :---: |
-| ⚡ **Velox 2D** | **XPBD Position Constraints** | **0.33 ms** | **3,012.4 FPS** | **12,049,680** |
-| **Box2D v2.4** | Distance Joint PGS | 0.20 ms | 4,929.2 FPS | 2,464,596 |
-| **Chipmunk2D** | Pin / Pivot Joint | 0.32 ms | 3,162.9 FPS | 1,581,462 |
+| Physics Engine | Constraint Formulation | Avg Step Time | Uncapped FPS | Memory Footprint | Velox vs. Box2D |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| ⚡ **Velox 2D** | **Graph-Colored XPBD Constraints** | **0.114–0.115 ms** | **8,674–8,800 FPS** | **228–244 KB** | **1.45–1.51× faster** (2.2× faster than Chipmunk2D) |
+| **Box2D v2.4** | Distance Joint PGS | 0.167–0.172 ms | 5,815–5,998 FPS | 180–188 KB | Baseline |
+| **Chipmunk2D** | Pin / Pivot Joint | 0.247–0.258 ms | 3,878–4,056 FPS | 200–228 KB | — |
+
+#### 4. Head-to-Head Physical Accuracy vs. Box2D v2.4 (`test_accuracy_vs_box2d.exe`)
+| Accuracy Benchmark | Analytical Target | ⚡ Velox 2D (XPBD) | Box2D v2.4 | Result |
+| :--- | :---: | :---: | :---: | :--- |
+| **Free-Fall (2.0s, g = 9.8 m/s²)** | `19.6000 m` | **`19.6423 m` (`0.216%` err)** | `19.7633 m` (`0.833%` err) | **Velox 3.86× more accurate** |
+| **10-Box Vertical Stack (5.0s)** | `0.000 m` drift | **`dx=0.000m, dy=0.014m`** | `dx=0.001m, dy=0.092m` | **Velox 6.57× more stable** |
+| **Elastic Bounce KE (5.0s, e = 1.0)** | `1.0000` ratio | **`1.0000`** | `1.0000` | **Exact energy conservation** |
+| **20-Link Chain Stretch (5.0s)** | `< 0.05 m` | **`0.0365 m`** | `0.0226 m` | **Tight constraint (< 4 cm on 10m chain)** |
+| **Hyper-CCD Bullet (500 m/s)** | `NO` tunneling | **`NO` tunneling** | `NO` tunneling | **Zero tunneling** |
+
+\* *In sequential multi-engine runs, Windows heap reuse from Scenario 1's destroyed `b2World` causes Box2D's Scenario 2 WorkingSet delta to fluctuate (`64–76 KB` reused vs `548–580 KB` clean).*
 
 ---
 
@@ -97,7 +114,7 @@ Head-to-head performance benchmarks measured against **Box2D (v2.4.1)** and **Ch
 
 ### Prerequisites
 - CMake 3.20+
-- C++17 compatible compiler (MSVC 2019+, GCC 10+, Clang 11+)
+- C++20 compatible compiler with AVX2 support (MSVC 2022+, GCC 11+, Clang 14+)
 - Git
 
 ### Build Instructions
@@ -115,8 +132,12 @@ cmake --build build --config Release
 ### Run Tests & Benchmarks
 
 ```bash
-# Run all 22 automated unit tests
+# Run all 26 automated unit, scene & accuracy tests
 ctest --test-dir build --output-on-failure
+
+# Run live head-to-head accuracy suites (2D vs Box2D, 3D vs Box3D/Jolt/Bullet)
+.\build\bin\test_accuracy_vs_box2d.exe
+.\build\bin\test_accuracy_vs_3d_engines.exe
 
 # Run 3D benchmarks
 .\build\bin\benchmark_physics_3d.exe
@@ -165,15 +186,16 @@ ctest --test-dir build --output-on-failure
 VeloxWorld3D* world = Velox3D_CreateWorld();
 Velox3D_SetGravity(world, 0.0f, -9.81f, 0.0f);
 
-// Create static ground box (40m x 1m x 40m)
+// Create static ground box (40m x 1m x 40m) — quaternion order is (qw, qx, qy, qz)
 VeloxEntityID ground = Velox3D_CreateEntity(world);
-Velox3D_AddTransform(world, ground, 0.0f, -0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+Velox3D_AddTransform(world, ground, 0.0f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
 Velox3D_AddRigidBody(world, ground, 0.0f, true); // static
 Velox3D_AddBoxCollider(world, ground, 20.0f, 0.5f, 20.0f);
 
 // Create dynamic 3D cube (1m x 1m x 1m)
 VeloxEntityID cube = Velox3D_CreateEntity(world);
-Velox3D_AddTransform(world, cube, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+Velox3D_AddTransform(world, cube, 0.0f, 5.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+Velox3D_AddMovement(world, cube);
 Velox3D_AddRigidBody(world, cube, 1.0f, false);
 Velox3D_AddBoxCollider(world, cube, 0.5f, 0.5f, 0.5f);
 Velox3D_AddPhysicalMaterial(world, cube, 0.5f, 0.3f, 0.4f);
@@ -183,8 +205,8 @@ const float dt = 1.0f / 60.0f;
 for (int step = 0; step < 600; ++step) {
     Velox3D_Step(world, dt);
     
-    float x, y, z, qx, qy, qz, qw;
-    Velox3D_GetTransform(world, cube, &x, &y, &z, &qx, &qy, &qz, &qw);
+    float x, y, z, qw, qx, qy, qz;
+    Velox3D_GetTransform(world, cube, &x, &y, &z, &qw, &qx, &qy, &qz);
 }
 
 Velox3D_DestroyWorld(world);

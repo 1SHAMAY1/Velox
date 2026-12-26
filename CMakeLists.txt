@@ -71,12 +71,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_physics_3d.cpp")
     target_include_directories(benchmark_physics_3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_real_engines_3d.cpp")
-    add_executable(benchmark_real_engines_3d benchmarks/benchmark_real_engines_3d.cpp)
-    target_link_libraries(benchmark_real_engines_3d PRIVATE Velox)
-    target_include_directories(benchmark_real_engines_3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-endif()
-
 include(FetchContent)
 
 # Upstream Native Box2D
@@ -114,6 +108,95 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_real_engines.cpp")
         ${box2d_SOURCE_DIR}/include
         ${chipmunk_SOURCE_DIR}/include
     )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_accuracy_vs_box2d.cpp")
+    add_executable(test_accuracy_vs_box2d tests/test_accuracy_vs_box2d.cpp)
+    target_link_libraries(test_accuracy_vs_box2d PRIVATE Velox box2d)
+    target_include_directories(test_accuracy_vs_box2d PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${box2d_SOURCE_DIR}/include
+    )
+    add_test(NAME test_accuracy_vs_box2d COMMAND test_accuracy_vs_box2d)
+endif()
+
+# Upstream Native Jolt Physics (Industry-Standard Open-Source 3D Engine)
+FetchContent_Declare(
+    JoltPhysics
+    GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+    GIT_TAG v5.2.0
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR Build
+)
+set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(JoltPhysics)
+
+# Upstream Native Bullet Physics 3 (Industry-Standard Open-Source 3D Engine)
+FetchContent_Declare(
+    bullet3
+    GIT_REPOSITORY https://github.com/bulletphysics/bullet3.git
+    GIT_TAG 3.25
+    GIT_SHALLOW TRUE
+)
+set(BUILD_BULLET2_DEMOS OFF CACHE BOOL "" FORCE)
+set(BUILD_CPU_DEMOS OFF CACHE BOOL "" FORCE)
+set(BUILD_OPENGL3_DEMOS OFF CACHE BOOL "" FORCE)
+set(BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+set(BUILD_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_PYBULLET OFF CACHE BOOL "" FORCE)
+set(BUILD_ENET OFF CACHE BOOL "" FORCE)
+set(BUILD_CLSOCKET OFF CACHE BOOL "" FORCE)
+set(USE_MSVC_RUNTIME_LIBRARY_DLL ON CACHE BOOL "" FORCE)
+set(INSTALL_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(bullet3)
+
+# Upstream Native Box3D (Erin Catto, C17)
+FetchContent_Declare(
+    box3d
+    GIT_REPOSITORY https://github.com/erincatto/box3d.git
+    GIT_TAG main
+    GIT_SHALLOW TRUE
+)
+set(BOX3D_SAMPLES OFF CACHE BOOL "" FORCE)
+set(BOX3D_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(BOX3D_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(BOX3D_DOCS OFF CACHE BOOL "" FORCE)
+set(BOX3D_VALIDATE OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(box3d)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark_real_engines_3d.cpp")
+    add_executable(benchmark_real_engines_3d benchmarks/benchmark_real_engines_3d.cpp)
+    target_link_libraries(benchmark_real_engines_3d PRIVATE Velox Jolt BulletDynamics BulletCollision LinearMath box3d)
+    target_include_directories(benchmark_real_engines_3d PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${joltphysics_SOURCE_DIR}
+        ${bullet3_SOURCE_DIR}/src
+        ${box3d_SOURCE_DIR}/include
+    )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_accuracy_vs_3d_engines.cpp")
+    add_executable(test_accuracy_vs_3d_engines tests/test_accuracy_vs_3d_engines.cpp)
+    target_link_libraries(test_accuracy_vs_3d_engines PRIVATE Velox Jolt BulletDynamics BulletCollision LinearMath box3d)
+    target_include_directories(test_accuracy_vs_3d_engines PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${joltphysics_SOURCE_DIR}
+        ${bullet3_SOURCE_DIR}/src
+        ${box3d_SOURCE_DIR}/include
+    )
+    add_test(NAME test_accuracy_vs_3d_engines COMMAND test_accuracy_vs_3d_engines)
 endif()
 
 

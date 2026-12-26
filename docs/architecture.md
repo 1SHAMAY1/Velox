@@ -9,61 +9,63 @@ Velox is designed around two primary principles: **Data-Oriented ECS** for maxim
 Velox cleanly decouples state (components) from simulation logic (systems):
 
 - **`EntityManager` (`src/core/VelcoxECS.h`)**
-  - Manages contiguous, cache-aligned component pools indexed directly by entity ID.
-  - Generational entity recycling prevents stale index lookups.
-  - Zero dynamic heap allocations during runtime updates.
+  - Lazy monotonic `m_nextEntityID` + `PodVector<EntityID> m_freeIds` recycling + lazily-grown `Bitset m_aliveEntities` (zero eager `MAX_ENTITIES` allocation).
+  - Compact `uint32_t` sparse-to-dense component maps with lazy component registration on first `AddComponent<T>()`.
+  - `OnEntityDestroyed` hook automatically deactivates dangling joints referencing destroyed bodies.
+- **`Velox::JobSystem` (`src/core/JobSystem.h`, `src/core/JobSystem.cpp`)**
+  - Custom zero-allocation thread pool with pre-allocated lock-free MPMC ring queues, counter-based `Submit`/`Wait`, and `ParallelFor` with caller-thread participation.
 - **`PhysicsSystem` (`src/physics/PhysicsSystem.h`)**
-  - Stateless system processing flat component arrays sequentially.
-  - Maximizes SIMD vectorization and hardware prefetching.
+  - Processes flat component arrays with 8-wide `__m256` AVX2 SoA batching and O(E) 64-bit bitmask graph-colored parallel constraint batches (1-thread == N-thread bit-exact determinism).
 
 ---
 
 ## ⚡ XPBD Simulation Pipeline
 
-Each frame is subdivided into configurable sub-steps (default: **8 sub-steps per frame**):
+Broadphase and conflict-free graph coloring run **once per frame**, followed by **4 sub-steps per frame** (default):
 
 ```
-       ┌─────────────┐
-       │  Integrate  │   Semi-implicit Euler position & velocity prediction
-       └──────┬──────┘
-              │
-       ┌──────▼──────┐
-       │    Solve    │   Broadphase → Narrowphase → Constraint Projection
-       │ Constraints │   (Joints, Collisions, Contact Manifolds, Soft Bodies)
-       └──────┬──────┘
-              │
-       ┌──────▼──────┐
-       │   Derive    │   Update velocities from positional displacements:
-       │ Velocities  │   v = (x - x_prev) / dt
-       └──────┬──────┘
-              │
-       ┌──────▼──────┐
-       │   Resolve   │   Apply XPBD restitution & Coulomb friction impulses
-       │ Velocities  │
-       └─────────────┘
+       ┌──────────────────────────┐
+       │  Broadphase & Graph      │   Compact CSR FlatSpatialHash + O(E) 64-bit
+       │  Coloring (1× / frame)   │   bitmask coloring for contacts & joints
+       └────────────┬─────────────┘
+                    │
+    ┌───────────────▼───────────────┐
+    │      4× XPBD Sub-Steps        │
+    │  1. Integrate (AVX2 SoA)      │   Fused PrevVelocity snapshot + prediction
+    │  2. Solve Constraints         │   Parallel colored narrowphase & joints
+    │  3. Derive Velocities (AVX2)  │   v = (x - x_prev) / dt
+    │  4. Resolve Velocities        │   XPBD normalLambda restitution & friction
+    └───────────────┬───────────────┘
+                    │
+       ┌────────────▼─────────────┐
+       │  Islands, Lockstep Sleep │   Zero-heap sorted-array contact merge diff,
+       │  & Event Callbacks       │   DSU islands, mass-normalized specific KE
+       └──────────────────────────┘
 ```
 
-### Sub-step Breakdown
+### Pipeline Breakdown
 
-1. **Integrate:**
-   - Applies external forces, gravity, and velocities to compute predicted candidate positions $\tilde{x}$.
-   - Stores previous states ($x_{\text{prev}}, v_{\text{prev}}$) for XPBD velocity derivation.
-2. **Solve Constraints:**
-   - **Broadphase:** Spatial hash grid / fat-AABB spatial partition quickly prunes non-colliding entity pairs.
-   - **Narrowphase:** Dispatches SAT (Separating Axis Theorem) and shape-specific contact solvers.
-   - **XPBD Projection:** Positions are iteratively corrected using compliant constraint formulations.
-3. **Derive Velocities:**
-   - Evaluates true velocities based on total positional delta over sub-step $\Delta t$.
-4. **Resolve Velocities:**
-   - Applies friction (static & dynamic) and restitution (bouncing) at active contact manifolds.
+1. **Broadphase & Graph Coloring (Once per Frame):**
+   - Builds the 2-pass counting-sort CSR `FlatSpatialHash`, filters candidate pairs with exact AABB overlaps (excluding `collideConnected = false` revolute/prismatic pairs), and partitions pairs and distance joints into conflict-free color batches via O(E) 64-bit bitmask greedy coloring.
+2. **Integrate (8-wide AVX2 SoA):**
+   - Snapshots pre-step velocities (`PrevVelocity` fused into the same pass), applies gravity/forces, and predicts candidate positions $\tilde{x}$.
+3. **Solve Constraints (Parallel Graph-Colored):**
+   - Resolves each color batch in parallel across `Velox::JobSystem` into per-chunk contact buffers, merged deterministically in ascending chunk order.
+   - Solves distance joints (with a zero-anchor fast path that skips trig calls when `LocalAnchor == (0, 0)`), revolute joints (motor/limits before positional anchor), prismatic, gear, pulley, and soft-body constraints.
+4. **Derive Velocities (8-wide AVX2 SoA):**
+   - Evaluates true linear and angular velocities from positional deltas over $\Delta t$.
+5. **Resolve Velocities (Parallel Graph-Colored):**
+   - Applies impulse-based restitution (gated on pre-step approach velocity) and exact Coulomb friction derived from the XPBD positional Lagrange multiplier ($J_n = |\lambda| / (\Delta t \cdot n_{\text{pts}})$).
+6. **Islands, Lockstep Sleeping & Events:**
+   - Deduplicates flat `PodVector<ContactPairRecord>` arrays once per frame and diffs against persistent contacts via a zero-heap two-pointer merge.
+   - Unions dynamic contacts and active joints in `IslandManager` (DSU) and sleeps settled islands in lockstep using mass-normalized specific kinetic energy.
 
 ---
 
 ## 🔍 Collision Detection Pipeline
 
-### Broadphase
-- **Flat Spatial Hash:** Contiguous cell array providing $O(N)$ average time complexity with zero heap allocation during traversal.
-- **Dynamic Tree (BVH):** Optional bounding volume hierarchy for sparse and non-uniform scenes.
+### Broadphase & Raycasting
+- **Compact CSR `FlatSpatialHash` (`src/physics/FlatSpatialHash.h`):** Single unified 2-pass counting-sort CSR spatial hash grid (`tableSize = 1024`, `cellSize = 32.0f`) with power-of-two bitmask hashing, zero cell-overflow drops, exact AABB pre-filtering, and 2D Amanatides–Woo DDA grid raycasts.
 
 ### Narrowphase Dispatch Matrix
 

@@ -19,27 +19,9 @@ namespace Velox {
     /// Owns an entity manager + physics system pair representing one simulated scene.
     class VELOX_API World {
     public:
-        /// Constructs an empty world with zero gravity and all built-in components registered.
+        /// Constructs an empty world with zero gravity. Component arrays register lazily on first AddComponent.
         World() : m_gravity(0.0f, 0.0f) {
             m_entityManager = std::make_shared<EntityManager>();
-
-            // Register Components
-            m_entityManager->RegisterComponent<TransformComponent>();
-            m_entityManager->RegisterComponent<RigidBodyComponent>();
-            m_entityManager->RegisterComponent<MovementComponent>();
-            m_entityManager->RegisterComponent<ColliderComponent>();
-            m_entityManager->RegisterComponent<ForceFieldComponent>();
-            m_entityManager->RegisterComponent<RotationComponent>();
-            m_entityManager->RegisterComponent<OscillationComponent>();
-            m_entityManager->RegisterComponent<ProjectileComponent>();
-            m_entityManager->RegisterComponent<PhysicalMaterialComponent>();
-            m_entityManager->RegisterComponent<JointComponent>();
-            m_entityManager->RegisterComponent<RevoluteJointComponent>();
-            m_entityManager->RegisterComponent<PrismaticJointComponent>();
-            m_entityManager->RegisterComponent<GearJointComponent>();
-            m_entityManager->RegisterComponent<PulleyJointComponent>();
-            m_entityManager->RegisterComponent<SoftBodyComponent>();
-            
             m_physicsSystem = std::make_unique<PhysicsSystem>(m_entityManager);
         }
 

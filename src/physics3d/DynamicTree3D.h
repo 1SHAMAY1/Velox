@@ -29,10 +29,10 @@ namespace Velox {
     public:
         static constexpr int32_t NullNode = -1;
 
-        DynamicTree3D(int32_t initialCapacity = 256)
+        DynamicTree3D(int32_t initialCapacity = 128)
             : m_root(NullNode), m_freeList(NullNode), m_nodeCount(0) {
             m_nodes.Reserve(initialCapacity);
-            m_stack.Reserve(256);
+            m_stack.Reserve(64);
             ExpandPool(initialCapacity);
         }
 
@@ -40,7 +40,7 @@ namespace Velox {
             int32_t leaf = AllocateNode();
             
             // Fat AABB Margin
-            const Real margin = 0.1f;
+            const Real margin = 0.05f;
             m_nodes[leaf].aabb = aabb;
             m_nodes[leaf].aabb.Expand(margin);
             m_nodes[leaf].userData = userData;
@@ -68,7 +68,7 @@ namespace Velox {
 
             // Expand by fat AABB margin + predictive displacement
             AABB3D fatAABB = newAABB;
-            const Real margin = 0.1f;
+            const Real margin = 0.05f;
             fatAABB.Expand(margin);
 
             Vec3 d = displacement * 2.0f;

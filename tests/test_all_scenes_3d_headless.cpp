@@ -250,9 +250,9 @@ static void Setup5_ChaosDestruction(SceneContext& ctx) {
     auto ground = Velox3D_CreateEntity(w);
     Velox3D_AddTransform(w, ground, 0.0f, -0.5f, 0.0f, 1, 0, 0, 0);
     Velox3D_AddRigidBody(w, ground, 0.0f, true);
-    Velox3D_AddBoxCollider(w, ground, 25.0f, 0.5f, 25.0f);
+    Velox3D_AddBoxCollider(w, ground, 60.0f, 0.5f, 60.0f);
     Velox3D_AddPhysicalMaterial(w, ground, 0.6f, 0.4f, 0.1f);
-    ctx.entities.push_back({ground, "ground", 1, 25.0f, 0.5f, 25.0f, true});
+    ctx.entities.push_back({ground, "ground", 1, 60.0f, 0.5f, 60.0f, true});
 
     int towerLevels = 14, towerSide = 4;
     float cubeHalf = 0.4f, stepDist = 0.84f, startX = 2.0f, startZ = 0.0f;

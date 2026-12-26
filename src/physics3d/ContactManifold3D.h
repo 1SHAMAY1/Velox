@@ -22,6 +22,8 @@ namespace Velox {
     struct ContactManifold3D {
         uint32_t entityA = 0;
         uint32_t entityB = 0;
+        uint32_t slotA = 0xFFFFFFFFu;
+        uint32_t slotB = 0xFFFFFFFFu;
         Vec3 normal = Vec3(0, 1, 0);      ///< Contact normal pointing from body A to body B
         int pointCount = 0;               ///< Up to 4 contact points for stable planar face contacts
         ContactPoint3D points[4];
@@ -47,6 +49,7 @@ namespace Velox {
 
         void Flip() {
             std::swap(entityA, entityB);
+            std::swap(slotA, slotB);
             normal = -normal;
             for (int i = 0; i < pointCount; ++i) {
                 std::swap(points[i].localPointA, points[i].localPointB);

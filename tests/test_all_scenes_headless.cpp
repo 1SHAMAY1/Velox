@@ -23,7 +23,7 @@ static size_t GetProcessWorkingSet() {
 static size_t GetProcessWorkingSet() { return 0; }
 #endif
 
-static bool ValidateWorldIntegrity(VeloxWorld* worldHandle, std::string& outError) {
+static bool ValidateWorldIntegrity(VeloxWorld* worldHandle, float W, float H, std::string& outError) {
     auto* world = reinterpret_cast<Velox::World*>(worldHandle);
     auto& em = world->GetEntityManager();
 
@@ -37,6 +37,13 @@ static bool ValidateWorldIntegrity(VeloxWorld* worldHandle, std::string& outErro
             if (std::isnan(tf.Rotation) || std::isinf(tf.Rotation)) {
                 outError = "Transform rotation NaN/Inf at entity " + std::to_string(e);
                 return false;
+            }
+            if (em.HasComponent<Velox::RigidBodyComponent>(e) && !em.GetComponent<Velox::RigidBodyComponent>(e).IsStatic) {
+                if (tf.Position.x < -5.0f || tf.Position.x > W + 5.0f || tf.Position.y < -5.0f || tf.Position.y > H + 5.0f) {
+                    outError = "Dynamic entity " + std::to_string(e) + " escaped arena walls at (" +
+                               std::to_string(tf.Position.x) + ", " + std::to_string(tf.Position.y) + ")";
+                    return false;
+                }
             }
         }
         if (em.HasComponent<Velox::MovementComponent>(e)) {
@@ -54,7 +61,34 @@ static bool ValidateWorldIntegrity(VeloxWorld* worldHandle, std::string& outErro
     return true;
 }
 
-static void AddWalls(VeloxWorld* world, float screenWidth, float screenHeight, float wallThickness = 40.0f) {
+static float ComputeTotalDynamicKE(VeloxWorld* worldHandle) {
+    auto* world = reinterpret_cast<Velox::World*>(worldHandle);
+    auto& em = world->GetEntityManager();
+    float ke = 0.0f;
+    for (Velox::EntityID e = 0; e < 2000; ++e) {
+        if (!em.HasComponent<Velox::RigidBodyComponent>(e) || !em.HasComponent<Velox::MovementComponent>(e)) continue;
+        const auto& rb = em.GetComponent<Velox::RigidBodyComponent>(e);
+        if (rb.IsStatic || rb.InverseMass <= 0.0f) continue;
+        const auto& mv = em.GetComponent<Velox::MovementComponent>(e);
+        ke += 0.5f * (1.0f / rb.InverseMass) * (mv.Velocity.x * mv.Velocity.x + mv.Velocity.y * mv.Velocity.y);
+    }
+    return ke;
+}
+
+static int CountSleepingDynamicBodies(VeloxWorld* worldHandle) {
+    auto* world = reinterpret_cast<Velox::World*>(worldHandle);
+    auto& em = world->GetEntityManager();
+    int sleeping = 0;
+    for (Velox::EntityID e = 0; e < 2000; ++e) {
+        if (!em.HasComponent<Velox::RigidBodyComponent>(e)) continue;
+        const auto& rb = em.GetComponent<Velox::RigidBodyComponent>(e);
+        if (!rb.IsStatic && rb.IsSleeping) sleeping++;
+    }
+    return sleeping;
+}
+
+static void AddWalls(VeloxWorld* world, float screenWidth, float screenHeight, float wallThickness = 40.0f,
+                     float staticFriction = 0.5f, float dynamicFriction = 0.3f, float restitution = 0.5f) {
     struct WallDef { float x, y, w, h; };
     WallDef walls[] = {
         {screenWidth/2.0f, wallThickness/2.0f, screenWidth, wallThickness},
@@ -69,12 +103,13 @@ static void AddWalls(VeloxWorld* world, float screenWidth, float screenHeight, f
         Velox_AddRigidBody(world, id, 0.0f, true);
         Velox_AddMovement(world, id);
         Velox_AddBoxCollider(world, id, w.w, w.h);
+        Velox_AddPhysicalMaterial(world, id, staticFriction, dynamicFriction, restitution);
     }
 }
 
 // 1. Bouncing Balls
 static void Setup1_BouncingBalls(VeloxWorld* world, float W, float H) {
-    AddWalls(world, W, H, 20.0f);
+    AddWalls(world, W, H, 20.0f, 0.0f, 0.0f, 1.0f);
     Velox_SetGravity(world, 0.0f, 0.0f);
 
     for (int i = 0; i < 2; ++i) {
@@ -637,6 +672,7 @@ int main() {
         VeloxWorld* world = Velox_CreateWorld();
         sc.setup(world, screenW, screenH);
 
+        float initialKE = (sceneIdx == 0) ? ComputeTotalDynamicKE(world) : 0.0f;
         bool sceneOk = true;
         std::string failReason;
         auto startTime = std::chrono::high_resolution_clock::now();
@@ -644,10 +680,40 @@ int main() {
         for (int frame = 0; frame < sc.targetSteps; ++frame) {
             Velox_Step(world, dt);
 
-            if (!ValidateWorldIntegrity(world, failReason)) {
+            if (!ValidateWorldIntegrity(world, screenW, screenH, failReason)) {
                 sceneOk = false;
                 failReason += " (at frame " + std::to_string(frame) + "/" + std::to_string(sc.targetSteps) + ")";
                 break;
+            }
+        }
+
+        // Scene-specific physical accuracy assertions at t = 10.0s
+        if (sceneOk && sceneIdx == 0) {
+            float finalKE = ComputeTotalDynamicKE(world);
+            if (initialKE > 0.0f && (finalKE / initialKE) < 0.95f) {
+                sceneOk = false;
+                failReason = "Elastic KE conservation failed: ratio=" + std::to_string(finalKE / initialKE);
+            }
+        } else if (sceneOk && sceneIdx == 8) {
+            int hits = 0;
+            for (int deg = 0; deg < 360; ++deg) {
+                float rad = deg * 3.14159265f / 180.0f;
+                float hx, hy, nx, ny, frac;
+                Velox::EntityID hitEnt;
+                if (Velox_Raycast(world, screenW * 0.5f, screenH * 0.5f, std::cos(rad), std::sin(rad), 2000.0f,
+                                  &hx, &hy, &nx, &ny, &frac, &hitEnt)) {
+                    hits++;
+                }
+            }
+            if (hits != 360) {
+                sceneOk = false;
+                failReason = "360-deg raycast sweep missed: " + std::to_string(hits) + "/360";
+            }
+        } else if (sceneOk && sceneIdx == 11) {
+            int sleeping = CountSleepingDynamicBodies(world);
+            if (sleeping < 4) {
+                sceneOk = false;
+                failReason = "Sleeping showcase failed to put resting bodies to sleep: " + std::to_string(sleeping);
             }
         }
 

@@ -444,18 +444,19 @@ namespace Velox {
         Vec3 prev = inVerts[inCount - 1];
         Real prevDist = (prev - planeOrigin).Dot(planeNormal);
 
+        const Real clipEps = -1e-5f;
         for (int i = 0; i < inCount; ++i) {
             Vec3 curr = inVerts[i];
             Real currDist = (curr - planeOrigin).Dot(planeNormal);
 
-            if (currDist >= 0.0f) {
-                if (prevDist < 0.0f) {
+            if (currDist >= clipEps) {
+                if (prevDist < clipEps) {
                     Real denom = prevDist - currDist;
                     Real t = (std::abs(denom) > 1e-7f) ? (prevDist / denom) : 0.0f;
                     if (outCount < 8) outVerts[outCount++] = prev + (curr - prev) * std::clamp(t, 0.0f, 1.0f);
                 }
                 if (outCount < 8) outVerts[outCount++] = curr;
-            } else if (prevDist >= 0.0f) {
+            } else if (prevDist >= clipEps) {
                 Real denom = prevDist - currDist;
                 Real t = (std::abs(denom) > 1e-7f) ? (prevDist / denom) : 0.0f;
                 if (outCount < 8) outVerts[outCount++] = prev + (curr - prev) * std::clamp(t, 0.0f, 1.0f);
