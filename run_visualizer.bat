@@ -4,7 +4,7 @@ if exist "build\bin\VeloxVisualizer.exe" (
     start "" "build\bin\VeloxVisualizer.exe"
 ) else (
     echo Visualizer not found at build\bin\VeloxVisualizer.exe! Building...
-    cmake --build build --target VeloxVisualizer
+    cmake -S . -B build -DVELOX_BUILD_VISUALIZER=ON && cmake --build build --target VeloxVisualizer
     if %ERRORLEVEL% EQU 0 (
         start "" "build\bin\VeloxVisualizer.exe"
     ) else (

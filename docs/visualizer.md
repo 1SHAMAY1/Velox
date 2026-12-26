@@ -2,6 +2,15 @@
 
 The visualizer (`VeloxVisualizer.exe`) is powered by **Raylib** and features 16 interactive testbeds and benchmarks.
 
+It is **opt-in** so core physics builds and CI stay headless without fetching Raylib:
+
+```bash
+cmake -S . -B build -DVELOX_BUILD_VISUALIZER=ON
+cmake --build build --target VeloxVisualizer
+```
+
+Pass `-DVELOX_BUILD_VISUALIZER=OFF` (the default) to omit it.
+
 ---
 
 ## 🕹️ Controls
