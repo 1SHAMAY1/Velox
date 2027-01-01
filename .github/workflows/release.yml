@@ -36,6 +36,13 @@ jobs:
             cmake_args: ""
             cpack_generator: TGZ
             archive_ext: tar.gz
+          - target: macos-arm64
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+            cmake_args: ""
+            cpack_generator: TGZ
+            archive_ext: tar.gz
           - target: macos-x64
             os: macos-latest
             cc: clang

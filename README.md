@@ -118,22 +118,23 @@ Head-to-head performance, memory, and accuracy benchmarks measured against **Box
 - CMake 3.20+
 - C++20 compatible compiler (MSVC 2022+, GCC 11+, Clang 14+)
 - Git (only needed when `VELOX_BUILD_TESTS=ON` or `VELOX_BUILD_VISUALIZER=ON`)
-- AVX2-capable x64 CPU by default (`VELOX_SIMD=ON`); pass `-DVELOX_SIMD=OFF` for non-AVX2 or ARM64 targets
+- AVX2-capable x64 CPU by default on x86/x86_64 (`VELOX_SIMD=ON`); automatically uses the scalar path on ARM64 / non-x86 targets (or pass `-DVELOX_SIMD=OFF` on non-AVX2 x64 CPUs)
 
-### Option A: Prebuilt Release Archives (`v0.1.0`)
+### Option A: Prebuilt Release Archives (`v0.1.1`)
 
 Download the archive for your platform from [GitHub Releases](https://github.com/1SHAMAY1/Velox/releases/latest):
 
 | Platform | Archive |
 | :--- | :--- |
-| Windows (x64, MSVC) | `Velox-0.1.0-windows-x64.zip` |
-| Linux (x64, GCC) | `Velox-0.1.0-linux-x64.tar.gz` |
-| macOS (x64, Clang) | `Velox-0.1.0-macos-x64.tar.gz` |
+| Windows (x64, MSVC) | `Velox-0.1.1-windows-x64.zip` |
+| Linux (x64, GCC) | `Velox-0.1.1-linux-x64.tar.gz` |
+| macOS (arm64, Clang) | `Velox-0.1.1-macos-arm64.tar.gz` |
+| macOS (x64, Clang) | `Velox-0.1.1-macos-x64.tar.gz` |
 | Checksums | `SHA256SUMS.txt` |
 
 Each archive bundles both 2D and 3D engines in a single static library (`Velox.lib` / `libVelox.a`), headers under `include/velox/`, CMake config files under `lib/cmake/Velox/`, `LICENSE`, and `README.md`.
 
-> Prebuilt binaries are built with `VELOX_SIMD=ON` (AVX2 required; Rosetta 2 on Apple Silicon Macs). Build from source with `-DVELOX_SIMD=OFF` otherwise.
+> Prebuilt x64 archives are compiled with `VELOX_SIMD=ON` (AVX2 required). The `macos-arm64` archive runs natively on Apple Silicon without Rosetta 2. Build from source with `-DVELOX_SIMD=OFF` for non-AVX2 x64 CPUs.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -144,7 +145,7 @@ add_executable(MyApp main.cpp)
 target_link_libraries(MyApp PRIVATE Velox::Velox)
 ```
 
-Configure with `-DCMAKE_PREFIX_PATH=/path/to/Velox-0.1.0-<platform>`.
+Configure with `-DCMAKE_PREFIX_PATH=/path/to/Velox-0.1.1-<platform>`.
 
 ### Option B: CMake `FetchContent`
 
@@ -153,7 +154,7 @@ include(FetchContent)
 FetchContent_Declare(
     Velox
     GIT_REPOSITORY https://github.com/1SHAMAY1/Velox.git
-    GIT_TAG v0.1.0
+    GIT_TAG v0.1.1
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(Velox)
