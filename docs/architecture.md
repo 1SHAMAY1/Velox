@@ -15,7 +15,8 @@ Velox cleanly decouples state (components) from simulation logic (systems):
   - Compact `uint32_t` sparse-to-dense component maps with lazy component registration on first `AddComponent<T>()`.
   - `OnEntityDestroyed` hook automatically deactivates dangling joints referencing destroyed bodies.
 - **`Velox::JobSystem` (`src/core/JobSystem.h`, `src/core/JobSystem.cpp`)**
-  - Custom zero-allocation thread pool with pre-allocated lock-free MPMC ring queues, counter-based `Submit`/`Wait`, and `ParallelFor` with caller-thread participation.
+  - Custom zero-allocation thread pool with pre-allocated lock-free bounded MPMC ring queues, counter-based `Submit`/`Wait`, and `ParallelFor` with caller-thread participation.
+  - Supports lazy worker startup, explicit `Shutdown()` for safe DLL/static teardown, and an optional `JobSystemBackend` adapter (`SetExternalBackend` / `ClearExternalBackend`) so host engines can supply their own thread/job system (`parallelFor` fast path or `submit`/`wait` callbacks).
 - **`PhysicsSystem` (`src/physics/PhysicsSystem.h`)**
   - Processes flat component arrays with 8-wide `__m256` AVX2 SoA batching and O(E) 64-bit bitmask graph-colored parallel constraint batches (1-thread == N-thread bit-exact determinism).
 

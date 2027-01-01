@@ -24,7 +24,7 @@
 - **Flat 3D C ABI:** `extern "C"` API in `include/velox/Velox3DAPI.h` (uses `Velox::EntityID`, so include from C++).
 
 ### 2D Physics Core (Velox 2D)
-- **Parallel Graph-Colored XPBD Solver:** 4 sub-steps/frame with O(E) 64-bit bitmask graph coloring, custom zero-allocation `Velox::JobSystem` worker pool, and 1-thread == N-thread deterministic contact merging.
+- **Parallel Graph-Colored XPBD Solver:** 4 sub-steps/frame with O(E) 64-bit bitmask graph coloring, custom zero-allocation `Velox::JobSystem` worker pool (with lazy startup, explicit `Shutdown()`, and optional `JobSystemBackend` host-engine adapter), and 1-thread == N-thread deterministic contact merging.
 - **AVX2 SoA SIMD & Zero-Heap Hot Path:** 8-wide `__m256` AVX2 integration/velocity derivation, lazy-allocated `uint32_t` sparse-map ECS pools, and zero-heap sorted-array contact tracking (`248–460 KB` per 1,000 bodies).
 - **Compact CSR Spatial Hash & DDA Raycasts:** 2-pass counting-sort CSR `FlatSpatialHash` with exact AABB pre-filtering and 2D Amanatides–Woo DDA grid raycasts.
 - **Exact Swept CCD:** Rounded-box Minkowski `SweptCircleBox` & `SweptCircleCircle` TOI calculations prevent tunneling at 500+ m/s (50,000+ px/s).
@@ -120,16 +120,16 @@ Head-to-head performance, memory, and accuracy benchmarks measured against **Box
 - Git (only needed when `VELOX_BUILD_TESTS=ON` or `VELOX_BUILD_VISUALIZER=ON`)
 - AVX2-capable x64 CPU by default on x86/x86_64 (`VELOX_SIMD=ON`); automatically uses the scalar path on ARM64 / non-x86 targets (or pass `-DVELOX_SIMD=OFF` on non-AVX2 x64 CPUs)
 
-### Option A: Prebuilt Release Archives (`v0.1.1`)
+### Option A: Prebuilt Release Archives (`v0.1.2`)
 
 Download the archive for your platform from [GitHub Releases](https://github.com/1SHAMAY1/Velox/releases/latest):
 
 | Platform | Archive |
 | :--- | :--- |
-| Windows (x64, MSVC) | `Velox-0.1.1-windows-x64.zip` |
-| Linux (x64, GCC) | `Velox-0.1.1-linux-x64.tar.gz` |
-| macOS (arm64, Clang) | `Velox-0.1.1-macos-arm64.tar.gz` |
-| macOS (x64, Clang) | `Velox-0.1.1-macos-x64.tar.gz` |
+| Windows (x64, MSVC) | `Velox-0.1.2-windows-x64.zip` |
+| Linux (x64, GCC) | `Velox-0.1.2-linux-x64.tar.gz` |
+| macOS (arm64, Clang) | `Velox-0.1.2-macos-arm64.tar.gz` |
+| macOS (x64, Clang) | `Velox-0.1.2-macos-x64.tar.gz` |
 | Checksums | `SHA256SUMS.txt` |
 
 Each archive bundles both 2D and 3D engines in a single static library (`Velox.lib` / `libVelox.a`), headers under `include/velox/`, CMake config files under `lib/cmake/Velox/`, `LICENSE`, and `README.md`.
@@ -145,7 +145,7 @@ add_executable(MyApp main.cpp)
 target_link_libraries(MyApp PRIVATE Velox::Velox)
 ```
 
-Configure with `-DCMAKE_PREFIX_PATH=/path/to/Velox-0.1.1-<platform>`.
+Configure with `-DCMAKE_PREFIX_PATH=/path/to/Velox-0.1.2-<platform>`.
 
 ### Option B: CMake `FetchContent`
 
@@ -154,7 +154,7 @@ include(FetchContent)
 FetchContent_Declare(
     Velox
     GIT_REPOSITORY https://github.com/1SHAMAY1/Velox.git
-    GIT_TAG v0.1.1
+    GIT_TAG v0.1.2
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(Velox)
