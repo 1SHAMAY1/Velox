@@ -399,6 +399,113 @@ static void TestJobSystemDeterminism() {
     std::cout << "[PASS] JobSystem 1-thread vs 4-thread determinism (" << single.size() << " bodies)\n";
 }
 
+// 11. JobSystem Shutdown/restart lifecycle and external backend forwarding
+static void TestJobSystemLifecycleAndExternalBackend() {
+    auto& js = Velox::JobSystem::Get();
+    const uint32_t origThreads = js.GetThreadCount();
+
+    // Repeated Shutdown() calls must be safe and leave single-threaded mode
+    js.SetThreadCount(4);
+    js.Shutdown();
+    js.Shutdown();
+    assert(js.GetThreadCount() == 1u);
+    assert(!js.HasExternalBackend());
+
+    // Restarting after Shutdown() works cleanly
+    js.SetThreadCount(3);
+    assert(js.GetThreadCount() == 3u);
+    int sum = 0;
+    js.ParallelFor(256, 32, [&](uint32_t s, uint32_t e, uint32_t) {
+        (void)s; (void)e;
+    });
+    // Use per-chunk array to avoid locking
+    std::array<int, 8> chunkSums{};
+    js.ParallelFor(256, 32, [&](uint32_t s, uint32_t e, uint32_t c) {
+        for (uint32_t i = s; i < e; ++i) chunkSums[c] += 1;
+    });
+    for (int v : chunkSums) sum += v;
+    assert(sum == 256);
+
+    // Test external backend with parallelFor fast path
+    struct MockParallelForBackend {
+        int calls = 0;
+        uint32_t threads = 4;
+    } mockPF;
+
+    Velox::JobSystemBackend pfBackend{};
+    pfBackend.userData = &mockPF;
+    pfBackend.getThreadCount = [](void* ud) -> uint32_t {
+        return static_cast<MockParallelForBackend*>(ud)->threads;
+    };
+    pfBackend.parallelFor = [](void* ud, uint32_t count, uint32_t grain,
+                               Velox::ParallelForChunkFunction chunkFn, void* ctx) {
+        auto* self = static_cast<MockParallelForBackend*>(ud);
+        self->calls++;
+        const uint32_t numChunks = (count + grain - 1u) / grain;
+        for (uint32_t c = 0; c < numChunks; ++c) {
+            uint32_t s = c * grain;
+            uint32_t e = (s + grain < count) ? (s + grain) : count;
+            chunkFn(ctx, s, e, c);
+        }
+    };
+
+    js.SetExternalBackend(pfBackend);
+    assert(js.HasExternalBackend());
+    assert(js.GetThreadCount() == 4u);
+    assert(js.GetWorkerCount() == 3u);
+    chunkSums.fill(0);
+    js.ParallelFor(256, 32, [&](uint32_t s, uint32_t e, uint32_t c) {
+        for (uint32_t i = s; i < e; ++i) chunkSums[c] += 1;
+    });
+    sum = 0;
+    for (int v : chunkSums) sum += v;
+    assert(mockPF.calls == 1);
+    assert(sum == 256);
+
+    // Test external backend with submit + wait path
+    struct MockSubmitBackend {
+        int submitCalls = 0;
+        int waitCalls = 0;
+        uint32_t threads = 4;
+    } mockSW;
+
+    Velox::JobSystemBackend swBackend{};
+    swBackend.userData = &mockSW;
+    swBackend.getThreadCount = [](void* ud) -> uint32_t {
+        return static_cast<MockSubmitBackend*>(ud)->threads;
+    };
+    swBackend.submit = [](void* ud, Velox::JobFunction fn, void* jobData, Velox::JobCounter* counter) {
+        auto* self = static_cast<MockSubmitBackend*>(ud);
+        self->submitCalls++;
+        fn(jobData, 1u);
+        if (counter) counter->remaining.fetch_sub(1, std::memory_order_release);
+    };
+    swBackend.wait = [](void* ud, Velox::JobCounter* counter) {
+        auto* self = static_cast<MockSubmitBackend*>(ud);
+        self->waitCalls++;
+        assert(!counter || counter->remaining.load(std::memory_order_acquire) == 0);
+    };
+
+    js.SetExternalBackend(swBackend);
+    assert(js.HasExternalBackend());
+    chunkSums.fill(0);
+    js.ParallelFor(256, 32, [&](uint32_t s, uint32_t e, uint32_t c) {
+        for (uint32_t i = s; i < e; ++i) chunkSums[c] += 1;
+    });
+    sum = 0;
+    for (int v : chunkSums) sum += v;
+    assert(mockSW.submitCalls > 0);
+    assert(mockSW.waitCalls == 1);
+    assert(sum == 256);
+
+    js.ClearExternalBackend();
+    assert(!js.HasExternalBackend());
+    assert(js.GetThreadCount() == 1u);
+
+    js.SetThreadCount(origThreads > 0 ? origThreads : 1u);
+    std::cout << "[PASS] JobSystem lifecycle & external backend forwarding\n";
+}
+
 int main() {
     std::cout << "=== Running Velox 2D Audit Regression Tests ===\n";
     TestBoxBoxRestitutionAndNormal();
@@ -411,6 +518,7 @@ int main() {
     TestIslandManagerSafety();
     TestApiAndEcsSafety();
     TestJobSystemDeterminism();
+    TestJobSystemLifecycleAndExternalBackend();
     std::cout << "=== All 2D Audit Regression Tests Passed! ===\n";
     return 0;
 }
