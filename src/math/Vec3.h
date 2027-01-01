@@ -10,7 +10,8 @@
 #include <iostream>
 #include <algorithm>
 
-#ifdef VELOX_SIMD
+#if defined(VELOX_SIMD) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#define VELOX_USE_SSE 1
 #include <xmmintrin.h>
 #include <emmintrin.h>
 #include <smmintrin.h>
@@ -26,7 +27,7 @@ namespace Velox {
         Vec3(Real _x, Real _y, Real _z) : x(_x), y(_y), z(_z) {}
         explicit Vec3(Real scalar) : x(scalar), y(scalar), z(scalar) {}
 
-#ifdef VELOX_SIMD
+#ifdef VELOX_USE_SSE
         Vec3 operator+(const Vec3& other) const {
             __m128 a = _mm_set_ps(0.0f, z, y, x);
             __m128 b = _mm_set_ps(0.0f, other.z, other.y, other.x);

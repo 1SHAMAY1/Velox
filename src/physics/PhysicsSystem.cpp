@@ -21,7 +21,10 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <immintrin.h>
+#if defined(VELOX_SIMD) && defined(__AVX2__)
+    #define VELOX_USE_AVX2 1
+    #include <immintrin.h>
+#endif
 
 namespace Velox {
 
@@ -814,9 +817,11 @@ namespace Velox {
         const Real gy = m_gravity.y;
 
         JobSystem::Get().ParallelFor(n, 512u, [&](uint32_t start, uint32_t end, uint32_t) {
+#if defined(VELOX_USE_AVX2)
             const __m256 vDt = _mm256_set1_ps(dt);
             const __m256 vGx = _mm256_set1_ps(gx);
             const __m256 vGy = _mm256_set1_ps(gy);
+#endif
 
             alignas(32) float px[8], py[8], vx[8], vy[8], fx[8], fy[8], invM[8], mass[8];
             EntityID batchIds[8];
@@ -824,6 +829,7 @@ namespace Velox {
 
             auto flushBatch = [&]() {
                 if (lane == 0) return;
+#if defined(VELOX_USE_AVX2)
                 if (lane == 8) {
                     __m256 mPx = _mm256_load_ps(px);
                     __m256 mPy = _mm256_load_ps(py);
@@ -852,6 +858,16 @@ namespace Velox {
                         py[k] += vy[k] * dt;
                     }
                 }
+#else
+                for (int k = 0; k < lane; ++k) {
+                    float ax = (fx[k] + gx * mass[k]) * invM[k];
+                    float ay = (fy[k] + gy * mass[k]) * invM[k];
+                    vx[k] += ax * dt;
+                    vy[k] += ay * dt;
+                    px[k] += vx[k] * dt;
+                    py[k] += vy[k] * dt;
+                }
+#endif
                 for (int k = 0; k < lane; ++k) {
                     EntityID bid = batchIds[k];
                     auto& tr = transArray->GetData(bid);
@@ -2386,11 +2402,13 @@ namespace Velox {
         const Real maxAngVel = 50.0f;
 
         JobSystem::Get().ParallelFor(n, 512u, [&](uint32_t start, uint32_t end, uint32_t) {
+#if defined(VELOX_USE_AVX2)
             const __m256 vInvDt = _mm256_set1_ps(invDt);
             const __m256 vDt = _mm256_set1_ps(dt);
             const __m256 vOne = _mm256_set1_ps(1.0f);
             const __m256 vMaxVel = _mm256_set1_ps(maxVel);
             const __m256 vMaxVelSq = _mm256_set1_ps(maxVel * maxVel);
+#endif
 
             alignas(32) float px[8], py[8], ppx[8], ppy[8], damp[8], vx[8], vy[8];
             EntityID batchIds[8];
@@ -2398,6 +2416,7 @@ namespace Velox {
 
             auto flushBatch = [&]() {
                 if (lane == 0) return;
+#if defined(VELOX_USE_AVX2)
                 if (lane == 8) {
                     __m256 dvx = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(px), _mm256_load_ps(ppx)), vInvDt);
                     __m256 dvy = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(py), _mm256_load_ps(ppy)), vInvDt);
@@ -2425,6 +2444,20 @@ namespace Velox {
                         vy[k] = dvy * df;
                     }
                 }
+#else
+                for (int k = 0; k < lane; ++k) {
+                    float dvx = (px[k] - ppx[k]) * invDt;
+                    float dvy = (py[k] - ppy[k]) * invDt;
+                    float magSq = dvx * dvx + dvy * dvy;
+                    if (magSq > maxVel * maxVel) {
+                        float s = maxVel / std::sqrt(magSq);
+                        dvx *= s; dvy *= s;
+                    }
+                    float df = 1.0f / (1.0f + damp[k] * dt);
+                    vx[k] = dvx * df;
+                    vy[k] = dvy * df;
+                }
+#endif
                 for (int k = 0; k < lane; ++k) {
                     auto& mv = moveArray->GetData(batchIds[k]);
                     mv.Velocity.x = vx[k];
