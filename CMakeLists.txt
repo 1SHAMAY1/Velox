@@ -160,11 +160,12 @@ set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(JoltPhysics)
 
 # Upstream Native Bullet Physics 3 (Industry-Standard Open-Source 3D Engine)
+# Upstream removed the "3.25" git tag when reorganizing toward 4.0.0-alpha;
+# fetch the exact 3.25 release commit archive directly so FetchContent stays reproducible.
 FetchContent_Declare(
     bullet3
-    GIT_REPOSITORY https://github.com/bulletphysics/bullet3.git
-    GIT_TAG 3.25
-    GIT_SHALLOW TRUE
+    URL https://github.com/bulletphysics/bullet3/archive/2c204c49e56ed15ec5fcfa71d199ab6d6570b3f5.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 set(BUILD_BULLET2_DEMOS OFF CACHE BOOL "" FORCE)
 set(BUILD_CPU_DEMOS OFF CACHE BOOL "" FORCE)

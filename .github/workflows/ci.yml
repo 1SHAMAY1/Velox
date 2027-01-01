@@ -49,8 +49,8 @@ jobs:
               {"id": "windows-clang", "group": "windows", "name": "Windows (Clang)", "os": "windows-latest", "cc": "clang-cl", "cxx": "clang-cl", "build_type": "Release", "cmake_args": "-T ClangCL"},
               {"id": "linux-gcc",     "group": "linux",   "name": "Linux (GCC)",     "os": "ubuntu-latest",  "cc": "gcc",      "cxx": "g++",      "build_type": "Release", "cmake_args": ""},
               {"id": "linux-clang",   "group": "linux",   "name": "Linux (Clang)",   "os": "ubuntu-latest",  "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": ""},
-              {"id": "macos-clang",   "group": "macos",   "name": "macOS (Clang)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": "-DCMAKE_OSX_ARCHITECTURES=x86_64"},
-              {"id": "macos-xcode",   "group": "macos",   "name": "macOS (Xcode)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": "-G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64"},
+              {"id": "macos-clang",   "group": "macos",   "name": "macOS (Clang)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": ""},
+              {"id": "macos-xcode",   "group": "macos",   "name": "macOS (Xcode)",   "os": "macos-latest",   "cc": "clang",    "cxx": "clang++",  "build_type": "Release", "cmake_args": "-G Xcode"},
           ]
           selected = [e for e in entries if target == "all" or e["id"] == target or e["group"] == target]
           if not selected:
