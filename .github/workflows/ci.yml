@@ -23,8 +23,11 @@ on:
           - macos-clang
           - macos-xcode
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.platform || 'all' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +37,51 @@ jobs:
     timeout-minutes: 2
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      run_builds: ${{ steps.changes.outputs.run_builds }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect code or build changes
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual dispatch: running selected build matrix."
+            echo "run_builds=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            DIFF_CMD=(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          elif [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "Base commit unavailable (new branch or force-push): running full build matrix."
+            echo "run_builds=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            DIFF_CMD=(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA")
+          fi
+
+          CHANGED="$("${DIFF_CMD[@]}")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if echo "$CHANGED" | grep -Eq '^(include/|src/|tests/|benchmarks/|visualizer/|cmake/|CMakeLists\.txt$|\.github/workflows/)'; then
+            echo "Code or build files changed: running build matrix."
+            echo "run_builds=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/metadata-only change: skipping build matrix."
+            echo "run_builds=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build matrix
         id: set-matrix
         env:
@@ -62,6 +109,7 @@ jobs:
   build-and-test:
     name: ${{ matrix.name }}
     needs: plan
+    if: needs.plan.outputs.run_builds == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -89,3 +137,25 @@ jobs:
       - name: Test
         working-directory: build
         run: ctest -C ${{ matrix.build_type }} --output-on-failure --timeout 60
+
+  build-gate:
+    name: Build Gate
+    needs: [ plan, build-and-test ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify CI status
+        shell: bash
+        run: |
+          echo "plan: ${{ needs.plan.result }}"
+          echo "build-and-test: ${{ needs.build-and-test.result }}"
+          if [ "${{ needs.plan.result }}" != "success" ]; then
+            echo "::error::Target selection or change detection failed."
+            exit 1
+          fi
+          if [ "${{ needs.build-and-test.result }}" != "success" ] && [ "${{ needs.build-and-test.result }}" != "skipped" ]; then
+            echo "::error::Build matrix failed or was cancelled."
+            exit 1
+          fi
+          echo "Build Gate passed."
