@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug. For security vulnerabilities, please use [SECURITY.md](../../blob/main/SECURITY.md) instead of opening a public issue.
+        Thanks for taking the time to report a bug. For security vulnerabilities, please use [SECURITY.md](../../blob/main/.github/SECURITY.md) instead of opening a public issue.
 
   - type: dropdown
     id: area

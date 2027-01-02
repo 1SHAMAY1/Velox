@@ -9,7 +9,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVELOX_BUILD_VISUALIZER=ON
 cmake --build build --config Release --target VeloxVisualizer
 ```
 
-Pass `-DVELOX_BUILD_VISUALIZER=OFF` (the default) to omit it. On Windows, you can also run `.\run_visualizer.bat`.
+Pass `-DVELOX_BUILD_VISUALIZER=OFF` (the default) to omit it. On Windows, you can also run `.\scripts\run_visualizer.bat`.
 
 ---
 

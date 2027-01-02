@@ -1,4 +1,5 @@
 @echo off
+pushd "%~dp0.."
 if exist "build\bin\VeloxVisualizer.exe" (
     echo Starting Velox Visualizer...
     start "" "build\bin\VeloxVisualizer.exe"
@@ -11,3 +12,4 @@ if exist "build\bin\VeloxVisualizer.exe" (
         echo Build failed!
     )
 )
+popd

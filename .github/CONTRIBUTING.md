@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **Velox**. Bug reports, documentation improvements, tests, benchmarks, and code pull requests are all welcome.
 
-By contributing to this repository, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing to this repository, you agree that your contributions will be licensed under the [MIT License](../LICENSE).
 
 ---
 
@@ -20,6 +20,8 @@ By contributing to this repository, you agree that your contributions will be li
 | `benchmarks/` | Standalone and comparative engine benchmarks (Box2D, Chipmunk2D, Box3D, Jolt, Bullet) |
 | `visualizer/` | Optional Raylib 5.0 2D/3D visualizer (`-DVELOX_BUILD_VISUALIZER=ON`) |
 | `cmake/` | Package config template (`VeloxConfig.cmake.in`) |
+| `scripts/` | Helper scripts (`run_visualizer.bat`) |
+| `.github/` | Governance files, issue/PR templates, and CI/release workflows |
 | `docs/` | Architecture, API, component, testing, and visualizer documentation |
 
 ---

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Contributor and open-source governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, `.gitattributes`, `.editorconfig`, `.clang-format`).
+- Contributor and open-source governance files (`.github/CONTRIBUTING.md`, `.github/CODE_OF_CONDUCT.md`, `.github/SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, `.gitattributes`, `.editorconfig`, `.clang-format`).
 
 ## [0.1.2] - 2027-01-01
 

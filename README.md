@@ -80,7 +80,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `VELOX_BUILD_VISUALIZER` | `OFF` / `OFF` | Build the optional Raylib 5.0 2D/3D visualizer |
 | `VELOX_INSTALL` | `ON` / `OFF` | Generate install, exported target, and CPack targets |
 
-Build the optional visualizer with `-DVELOX_BUILD_VISUALIZER=ON --target VeloxVisualizer` (or `.\run_visualizer.bat` on Windows). See [docs/visualizer.md](docs/visualizer.md) for all 18 2D + 8 3D scenes and controls.
+Build the optional visualizer with `-DVELOX_BUILD_VISUALIZER=ON --target VeloxVisualizer` (or `.\scripts\run_visualizer.bat` on Windows). See [docs/visualizer.md](docs/visualizer.md) for all 18 2D + 8 3D scenes and controls.
 
 ### Minimal Example (C++)
 
@@ -115,7 +115,7 @@ For 2D, include `<velox/VeloxAPI.h>` and use `Velox_CreateWorld()`, `Velox_Creat
 | Benchmarks & Accuracy | [docs/benchmarks.md](docs/benchmarks.md) |
 | Testing & Validation Suite | [docs/testing.md](docs/testing.md) |
 | Visualizer & Demo Suite | [docs/visualizer.md](docs/visualizer.md) |
-| Contributing / Code of Conduct / Security | [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) |
+| Contributing / Code of Conduct / Security | [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) · [.github/CODE_OF_CONDUCT.md](.github/CODE_OF_CONDUCT.md) · [.github/SECURITY.md](.github/SECURITY.md) |
 | Releases & Changelog | [Releases](https://github.com/TimeEngineOrg/Velox/releases) · [CHANGELOG.md](CHANGELOG.md) |
 
 ---
