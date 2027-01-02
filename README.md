@@ -7,8 +7,8 @@
 **Velox** is a lightweight, high-performance 2D & 3D physics engine written in modern C++20. Powered by a cache-aligned **Data-Oriented ECS**, a custom zero-allocation **`Velox::JobSystem`**, **AVX2 SoA SIMD** batching, and a **Sub-stepped XPBD (Extended Position Based Dynamics)** solver, Velox simulates thousands of rigid bodies, deformable meshes, articulated joints, and collision manifolds with unconditional stability, ultra-low memory footprint, and higher speed and accuracy than Box2D v2.4.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/1SHAMAY1/Velox/actions/workflows/ci.yml/badge.svg)](https://github.com/1SHAMAY1/Velox/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/1SHAMAY1/Velox)](https://github.com/1SHAMAY1/Velox/releases/latest)
+[![CI](https://github.com/TimeEngineOrg/Velox/actions/workflows/ci.yml/badge.svg)](https://github.com/TimeEngineOrg/Velox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TimeEngineOrg/Velox)](https://github.com/TimeEngineOrg/Velox/releases/latest)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 ![Standard](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
@@ -124,7 +124,7 @@ Head-to-head performance, memory, and accuracy benchmarks measured against **Box
 
 ### Option A: Prebuilt Release Archives (`v0.1.2`)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/1SHAMAY1/Velox/releases/latest):
+Download the archive for your platform from [GitHub Releases](https://github.com/TimeEngineOrg/Velox/releases/latest):
 
 | Platform | Archive |
 | :--- | :--- |
@@ -155,7 +155,7 @@ Configure with `-DCMAKE_PREFIX_PATH=/path/to/Velox-0.1.2-<platform>`.
 include(FetchContent)
 FetchContent_Declare(
     Velox
-    GIT_REPOSITORY https://github.com/1SHAMAY1/Velox.git
+    GIT_REPOSITORY https://github.com/TimeEngineOrg/Velox.git
     GIT_TAG v0.1.2
     GIT_SHALLOW TRUE
 )
@@ -170,7 +170,7 @@ When consumed as a subproject, `VELOX_BUILD_TESTS` and `VELOX_INSTALL` default t
 
 ```bash
 # Clone the repository
-git clone https://github.com/1SHAMAY1/Velox.git
+git clone https://github.com/TimeEngineOrg/Velox.git
 cd Velox
 
 # Configure and build (Release recommended)

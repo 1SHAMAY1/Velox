@@ -13,7 +13,7 @@ Please do **not** report security vulnerabilities through public GitHub issues o
 
 Instead, report them privately through GitHub Security Advisories:
 
-- https://github.com/1SHAMAY1/Velox/security/advisories/new
+- https://github.com/TimeEngineOrg/Velox/security/advisories/new
 
 Include as much of the following as you can:
 - Affected version or commit hash

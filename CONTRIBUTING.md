@@ -84,6 +84,6 @@ ctest --test-dir build -C Release -R test_api_3d --output-on-failure
 
 ## Reporting Issues and Security Vulnerabilities
 
-- **Bugs & feature requests:** Use the repository [Issue Templates](https://github.com/1SHAMAY1/Velox/issues/new/choose).
+- **Bugs & feature requests:** Use the repository [Issue Templates](https://github.com/TimeEngineOrg/Velox/issues/new/choose).
 - **Security vulnerabilities:** Do **not** open a public issue. Follow [SECURITY.md](SECURITY.md).
 - **Conduct:** All participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
