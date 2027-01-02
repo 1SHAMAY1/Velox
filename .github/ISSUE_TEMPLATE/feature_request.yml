@@ -1,0 +1,48 @@
+name: Feature request
+description: Suggest a new feature, API addition, performance improvement, or documentation update.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Velox 2D
+        - Velox 3D
+        - Both 2D & 3D
+        - Public API (VeloxAPI.h / Velox3DAPI.h)
+        - Visualizer
+        - Build / CMake / Packaging
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What limitation or use case are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution or API
+      description: Describe the design, behavior, or function signatures you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in working on a pull request for this feature.

@@ -1,0 +1,16 @@
+---
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: c++20
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+BreakBeforeBraces: Attach
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortFunctionsOnASingleLine: Inline
+ColumnLimit: 120
+IndentCaseLabels: true
+NamespaceIndentation: Inner
+PointerAlignment: Left
+SortIncludes: Never
+...

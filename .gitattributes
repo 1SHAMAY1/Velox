@@ -1,0 +1,24 @@
+# Default text handling: store LF in git and normalize line endings
+* text=auto eol=lf
+
+# Windows scripts must keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.tar.gz binary
+*.lib binary
+*.a binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.exe binary
+*.obj binary
+*.pdb binary

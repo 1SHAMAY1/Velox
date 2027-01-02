@@ -1,0 +1,70 @@
+name: Bug report
+description: Report a bug, crash, physics instability, or build failure in Velox.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. For security vulnerabilities, please use [SECURITY.md](../../blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Velox 2D
+        - Velox 3D
+        - Both 2D & 3D
+        - Public API (VeloxAPI.h / Velox3DAPI.h)
+        - Visualizer
+        - Build / CMake / Packaging
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Describe the bug
+      description: A clear summary of what happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include a minimal C++ snippet, scene name, or exact CMake/CTest command.
+      placeholder: |
+        1. Configure with: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        2. Run: ...
+        3. Observe: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: |
+        - Velox version / commit: v0.1.0
+        - OS & architecture: Windows 11 x64 / Ubuntu 24.04 x64 / macOS arm64
+        - Compiler & version: MSVC 19.x / GCC 13 / Clang 18
+        - CMake version: 3.28
+        - VELOX_SIMD: ON / OFF
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      render: text
