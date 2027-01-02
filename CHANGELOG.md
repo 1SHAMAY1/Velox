@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Contributor and open-source governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, `.gitattributes`, `.editorconfig`, `.clang-format`).
 
+## [0.1.2] - 2027-01-01
+
+### Fixed
+- Hardened `Velox::JobSystem` lifecycle and added external backend adapter (`src/core/JobSystem.{h,cpp}`) with regression tests in `tests/test_2d_audit_regressions.cpp`.
+
+### Changed
+- Bumped project version to `0.1.2` and updated `README.md` and `docs/architecture.md`.
+
+## [0.1.1] - 2027-01-01
+
+### Added
+- Added native `macos-arm64` prebuilt package to `.github/workflows/release.yml`.
+
+### Fixed
+- Guarded x86 SSE/AVX2 intrinsics and flags for ARM64 and other non-x86 targets (`src/CMakeLists.txt`, `src/math/Vec3.h`, `src/physics/PhysicsSystem.cpp`).
+- Pinned Bullet3 3.25 archive URL and enabled native ARM64 testing on macOS CI.
+
 ## [0.1.0] - 2026-12-29
 
 First public release bundling both the 2D (`VeloxAPI.h`) and 3D (`Velox3DAPI.h`) XPBD physics engines in a single static library (`Velox::Velox`).

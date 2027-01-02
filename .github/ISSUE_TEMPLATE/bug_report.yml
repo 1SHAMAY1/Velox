@@ -55,7 +55,7 @@ body:
     attributes:
       label: Environment
       placeholder: |
-        - Velox version / commit: v0.1.0
+        - Velox version / commit: v0.1.2
         - OS & architecture: Windows 11 x64 / Ubuntu 24.04 x64 / macOS arm64
         - Compiler & version: MSVC 19.x / GCC 13 / Clang 18
         - CMake version: 3.28
