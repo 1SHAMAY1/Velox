@@ -1,6 +1,6 @@
 # Velox Physics Engine (2D & 3D)
 
-![Velox Logo](assets/velox_icon_window.png)
+<img src="assets/velox_icon_window.png" alt="Velox Physics Engine logo" width="140" />
 
 **Velox** is a lightweight, high-performance 2D & 3D physics engine written in modern C++20. Powered by a cache-aligned **Data-Oriented ECS**, a custom zero-allocation **`Velox::JobSystem`**, **AVX2 SoA SIMD** batching, and a **Sub-stepped XPBD (Extended Position Based Dynamics)** solver, Velox simulates thousands of rigid bodies, deformable meshes, articulated joints, and collision manifolds with unconditional stability, ultra-low memory footprint, and higher speed and accuracy than Box2D v2.4.
 
